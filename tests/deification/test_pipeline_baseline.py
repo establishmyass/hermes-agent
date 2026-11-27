@@ -17,16 +17,20 @@ CLEAN_ROOM_DIR = DOCS_DIR / "tickets" / "clean-room"
 # Terms that must NEVER appear inside outsourced clean-room tickets handed to Claude Code.
 _FORBIDDEN_CLEAN_ROOM_PATTERNS = (
     r"01-ARCHITECTURE\.md",
+    r"02-CONTRACTS\.md",
     r"03-PIPELINE-ROADMAP\.md",
     r"04-SECURITY-AUDIT-GATES\.md",
     r"\bpentest",
     r"\bvulnerabilit",
     r"\bhost\s+broker\b",
+    r"broker\.sock",
     r"\bpasskey\b",
     r"\bwebauthn\b",
     r"\bcodex\b",
     r"\bantigravity\b",
     r"\bvps\b",
+    r"\btailscale\b",
+    r"\bcaddy\b",
 )
 
 
@@ -57,15 +61,22 @@ class DeificationBaselineTest(unittest.TestCase):
         script = REPO_ROOT / "scripts" / "deify_check.sh"
         self.assertTrue(script.is_file(), f"Missing harness script: {script}")
 
-    def test_wave1_handoff_tickets_exist(self) -> None:
+    def test_wave1_and_wave2_handoff_tickets_exist(self) -> None:
         tickets_dir = DOCS_DIR / "tickets"
         required = (
             tickets_dir / "clean-room" / "WP-01-amputation.md",
+            tickets_dir / "clean-room" / "WP-02-four-wire-llm.md",
+            tickets_dir / "clean-room" / "WP-03-core-tools-audio-if.md",
+            tickets_dir / "clean-room" / "WP-07-sqlite-workspaces-usage.md",
+            tickets_dir / "clean-room" / "WP-09-cordis-plugin-bus.md",
+            tickets_dir / "WP-04-rootless-container-egress.md",
             tickets_dir / "WP-05-go-broker-core.md",
+            tickets_dir / "WP-06-go-broker-tier2-auth.md",
+            tickets_dir / "WP-08-hardened-fastapi-server.md",
             tickets_dir / "CODEX-G-BRK-1-review.md",
         )
         for path in required:
-            self.assertTrue(path.is_file(), f"Missing wave-1 ticket: {path}")
+            self.assertTrue(path.is_file(), f"Missing pipeline ticket: {path}")
             self.assertGreater(path.stat().st_size, 500, f"Ticket looks empty: {path}")
 
     def test_clean_room_tickets_contain_no_sensitive_or_architecture_context(self) -> None:
