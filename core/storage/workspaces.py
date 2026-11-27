@@ -13,7 +13,8 @@ import stat
 import tarfile
 import time
 import uuid
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -81,6 +82,24 @@ def require_active_workspace(conn: sqlite3.Connection, workspace_id: str) -> Non
         raise PermissionError("An active workspace is required")
 
 
+@contextmanager
+def workspace_read(
+    conn: sqlite3.Connection, workspace_id: str, actor_user_id: str | None, *, trusted_system: bool
+) -> Iterator[None]:
+    """Keep authorization and the tenant read in one snapshot, including inside an existing transaction."""
+    conn.execute("SAVEPOINT workspace_read")
+    try:
+        if actor_user_id is None and trusted_system is True:
+            require_active_workspace(conn, workspace_id)
+        elif actor_user_id is None:
+            raise PermissionError("An authenticated workspace reader is required")
+        else:
+            require_workspace_action(conn, actor_user_id, workspace_id, "read_session")
+        yield
+    finally:
+        conn.execute("RELEASE workspace_read")
+
+
 def _is_safe_archive_member_name(name: str) -> bool:
     if not name or "\x00" in name or "\\" in name or name.startswith("/"):
         return False
@@ -96,7 +115,7 @@ class WorkspaceRepository:
         self.data_root = Path(data_root)
 
     def _require_active_workspace(self, workspace_id: str) -> WorkspaceRecord:
-        ws = self.get_workspace(workspace_id)
+        ws = self._get_workspace(workspace_id)
         if ws is None:
             raise FileNotFoundError(f"Workspace not found: {workspace_id}")
         if ws.status != "active":
@@ -171,7 +190,13 @@ class WorkspaceRepository:
             created_at=created_at,
         )
 
-    def get_workspace(self, workspace_id: str) -> Optional[WorkspaceRecord]:
+    def get_workspace(
+        self, workspace_id: str, *, actor_user_id: str | None = None, trusted_system: bool = False
+    ) -> Optional[WorkspaceRecord]:
+        with workspace_read(self.conn, workspace_id, actor_user_id, trusted_system=trusted_system):
+            return self._get_workspace(workspace_id)
+
+    def _get_workspace(self, workspace_id: str) -> Optional[WorkspaceRecord]:
         cursor = self.conn.cursor()
         cursor.execute("SELECT * FROM workspaces WHERE id = ?", (workspace_id,))
         row = cursor.fetchone()
@@ -324,11 +349,17 @@ class WorkspaceRepository:
                 next_fd = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=cur_fd)
                 os.close(cur_fd)
                 cur_fd = next_fd
-            file_fd = os.open(parts[-1], flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=cur_fd)
+            # O_TRUNC would modify the inode before fstat can validate it.
+            open_flags = (flags & ~os.O_TRUNC) | os.O_NOFOLLOW | os.O_NONBLOCK
+            file_fd = os.open(parts[-1], open_flags, 0o600, dir_fd=cur_fd)
             try:
                 st = os.fstat(file_fd)
                 if not stat.S_ISREG(st.st_mode):
                     raise PermissionError(f"Non-regular file rejected: {rel_path}")
+                if st.st_nlink > 1:
+                    raise PermissionError(f"Hard-linked file rejected: {rel_path}")
+                if flags & os.O_TRUNC:
+                    os.ftruncate(file_fd, 0)
                 return file_fd
             except Exception:
                 os.close(file_fd)
@@ -345,10 +376,9 @@ class WorkspaceRepository:
         self, workspace: WorkspaceRecord, rel_path: str, data: bytes, *, actor_user_id: str
     ) -> None:
         fd = self.open_workspace_file_fd(
-            workspace, rel_path, flags=os.O_WRONLY | os.O_CREAT, actor_user_id=actor_user_id
+            workspace, rel_path, flags=os.O_WRONLY | os.O_CREAT | os.O_TRUNC, actor_user_id=actor_user_id
         )
         with os.fdopen(fd, "wb") as file:
-            file.truncate(0)
             file.write(data)
 
     def resolve_workspace_path(
@@ -419,7 +449,11 @@ class WorkspaceRepository:
         # Anchor files/ via O_NOFOLLOW before archiving (fails closed if files/ is a symlink)
         files_fd: Optional[int] = None
         workspace_files = Path(workspace.root_path) / "files"
-        if os.path.lexists(workspace_files):
+        try:
+            os.lstat(workspace_files)
+        except FileNotFoundError:
+            pass
+        else:
             try:
                 files_fd = self._open_trusted_files_dir_fd(workspace)
             except OSError as exc:
@@ -477,7 +511,7 @@ class WorkspaceRepository:
                 continue
             try:
                 lst = os.lstat(name, dir_fd=dir_fd)
-            except OSError:
+            except FileNotFoundError:
                 continue
             if stat.S_ISLNK(lst.st_mode):
                 continue
@@ -485,7 +519,7 @@ class WorkspaceRepository:
             if stat.S_ISDIR(lst.st_mode):
                 try:
                     sub_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=dir_fd)
-                except OSError:
+                except FileNotFoundError:
                     continue
                 try:
                     self._archive_dir_fd(tar, sub_fd, arcname, checksums)
@@ -493,22 +527,17 @@ class WorkspaceRepository:
                     os.close(sub_fd)
             elif stat.S_ISREG(lst.st_mode):
                 try:
-                    file_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
-                except OSError:
+                    file_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+                except FileNotFoundError:
                     continue
                 try:
                     fst = os.fstat(file_fd)
-                    if not stat.S_ISREG(fst.st_mode):
-                        os.close(file_fd)
+                    if not stat.S_ISREG(fst.st_mode) or fst.st_nlink > 1:
                         continue
-                    with os.fdopen(file_fd, "rb") as fobj:
+                    with os.fdopen(file_fd, "rb", closefd=False) as fobj:
                         file_data = fobj.read()
-                except OSError:
-                    try:
-                        os.close(file_fd)
-                    except OSError:
-                        pass
-                    continue
+                finally:
+                    os.close(file_fd)
                 tarinfo = tarfile.TarInfo(name=arcname)
                 tarinfo.size = len(file_data)
                 tarinfo.mode = stat.S_IMODE(fst.st_mode)
@@ -683,7 +712,7 @@ class WorkspaceRepository:
         with immediate_transaction(self.conn):
             if not self.can_export_or_wipe_workspace(actor_user_id, workspace_id, allow_wiping_status=True):
                 raise PermissionError("Unauthorized workspace wipe")
-            workspace = self.get_workspace(workspace_id)
+            workspace = self._get_workspace(workspace_id)
             self.conn.execute("UPDATE workspaces SET status = 'wiping' WHERE id = ?", (workspace_id,))
 
         # Cleanup errors leave the workspace sealed for retry.
@@ -691,8 +720,12 @@ class WorkspaceRepository:
             cleanup_hook(workspace_id)
 
         workspace_dir = Path(workspace.root_path)
-        if os.path.lexists(workspace_dir):
-            if os.path.islink(workspace_dir):
+        try:
+            root_stat = os.lstat(workspace_dir)
+        except FileNotFoundError:
+            pass
+        else:
+            if stat.S_ISLNK(root_stat.st_mode):
                 os.unlink(workspace_dir)
             else:
                 shutil.rmtree(workspace_dir)

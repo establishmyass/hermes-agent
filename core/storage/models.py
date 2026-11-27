@@ -69,7 +69,7 @@ class SessionRecord:
     mode: SessionMode
     trigger_mode: TriggerMode
     created_by_user_id: str
-    active_turn_lock_id: str | None = None
+    has_active_turn_lock: bool = False
     created_at: float = 0.0
     updated_at: float = 0.0
 

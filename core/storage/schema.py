@@ -70,6 +70,7 @@ _TABLE_DEFINITIONS = {
         trigger_mode TEXT NOT NULL CHECK (trigger_mode IN ('always', 'mention')),
         created_by_user_id TEXT NOT NULL REFERENCES users(id),
         active_turn_lock_id TEXT,
+        active_turn_lock_owner_id TEXT REFERENCES users(id),
         created_at REAL NOT NULL,
         updated_at REAL NOT NULL,
         UNIQUE (id, workspace_id)
@@ -343,7 +344,10 @@ def _upgrade_legacy_tables(conn: sqlite3.Connection) -> None:
     conn.execute("DROP TABLE IF EXISTS messages_fts")
     for table, definition in _TABLE_DEFINITIONS.items():
         conn.execute(f"CREATE TABLE {table}_v2 {definition}")
-        columns = ", ".join(row["name"] for row in conn.execute(f"PRAGMA table_info({table}_v2)"))
+        source_columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+        columns = ", ".join(
+            row["name"] for row in conn.execute(f"PRAGMA table_info({table}_v2)") if row["name"] in source_columns
+        )
         conn.execute(f"INSERT INTO {table}_v2 ({columns}) SELECT {columns} FROM {table}")
         conn.execute(f"DROP TABLE {table}")
         conn.execute(f"ALTER TABLE {table}_v2 RENAME TO {table}")
@@ -357,7 +361,7 @@ def initialize_database(db_path: str | Path) -> sqlite3.Connection:
         conn.execute("PRAGMA foreign_keys=OFF")
         with immediate_transaction(conn):
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version > 2:
+            if version > 3:
                 raise ValueError(f"Unsupported WP-07 schema version: {version}")
             if version < 2:
                 legacy = conn.execute(
@@ -372,7 +376,13 @@ def initialize_database(db_path: str | Path) -> sqlite3.Connection:
                     conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
                     if conn.execute("PRAGMA foreign_key_check").fetchone():
                         raise sqlite3.IntegrityError("Legacy WP-07 data violates workspace foreign keys")
-                conn.execute("PRAGMA user_version=2")
+            elif version == 2:
+                # Keep live tokens. Only a global owner can release an unattributed lock.
+                columns = {row["name"] for row in conn.execute("PRAGMA table_info(sessions)")}
+                if "active_turn_lock_owner_id" not in columns:
+                    conn.execute("ALTER TABLE sessions ADD COLUMN active_turn_lock_owner_id TEXT REFERENCES users(id)")
+            if version < 3:
+                conn.execute("PRAGMA user_version=3")
         conn.execute("PRAGMA foreign_keys=ON")
         return conn
     except BaseException:

@@ -15,7 +15,7 @@ from .models import (
     TriggerMode,
 )
 from .schema import immediate_transaction
-from .workspaces import require_active_workspace, require_workspace_action
+from .workspaces import require_active_workspace, require_workspace_action, workspace_read
 
 
 def _quote_fts5_phrase(query: str) -> str:
@@ -70,98 +70,66 @@ class SessionRepository:
         )
 
     def get_session(
-        self,
-        session_id: str,
-        *,
-        workspace_id: str,
+        self, session_id: str, *, workspace_id: str, actor_user_id: str | None = None, trusted_system: bool = False
     ) -> Optional[SessionRecord]:
         ws_id = _require_workspace_id(workspace_id)
-        cursor = self.conn.cursor()
-        cursor.execute(
-            "SELECT * FROM sessions WHERE id = ? AND workspace_id = ?",
-            (session_id, ws_id),
-        )
-        row = cursor.fetchone()
-        if row is None:
-            return None
+        with workspace_read(self.conn, ws_id, actor_user_id, trusted_system=trusted_system):
+            row = self.conn.execute(
+                "SELECT * FROM sessions WHERE id = ? AND workspace_id = ?", (session_id, ws_id)
+            ).fetchone()
+            return self._row_to_session(row) if row else None
+
+    def list_sessions(
+        self, workspace_id: str, *, actor_user_id: str | None = None, trusted_system: bool = False
+    ) -> list[SessionRecord]:
+        ws_id = _require_workspace_id(workspace_id)
+        with workspace_read(self.conn, ws_id, actor_user_id, trusted_system=trusted_system):
+            rows = self.conn.execute("SELECT * FROM sessions WHERE workspace_id = ? ORDER BY created_at DESC", (ws_id,))
+            return [self._row_to_session(row) for row in rows]
+
+    @staticmethod
+    def _row_to_session(row: sqlite3.Row) -> SessionRecord:
         return SessionRecord(
             id=row["id"],
             workspace_id=row["workspace_id"],
             title=row["title"],
-            mode=row["mode"],  # type: ignore
-            trigger_mode=row["trigger_mode"],  # type: ignore
+            mode=row["mode"],
+            trigger_mode=row["trigger_mode"],
             created_by_user_id=row["created_by_user_id"],
-            active_turn_lock_id=row["active_turn_lock_id"],
+            has_active_turn_lock=row["active_turn_lock_id"] is not None,
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
 
-    def list_sessions(self, workspace_id: str) -> list[SessionRecord]:
-        ws_id = _require_workspace_id(workspace_id)
-        cursor = self.conn.cursor()
-        cursor.execute(
-            "SELECT * FROM sessions WHERE workspace_id = ? ORDER BY created_at DESC",
-            (ws_id,),
-        )
-        return [
-            SessionRecord(
-                id=row["id"],
-                workspace_id=row["workspace_id"],
-                title=row["title"],
-                mode=row["mode"],  # type: ignore
-                trigger_mode=row["trigger_mode"],  # type: ignore
-                created_by_user_id=row["created_by_user_id"],
-                active_turn_lock_id=row["active_turn_lock_id"],
-                created_at=row["created_at"],
-                updated_at=row["updated_at"],
-            )
-            for row in cursor.fetchall()
-        ]
-
     def acquire_turn_lock(
-        self,
-        session_id: str,
-        lock_id: str,
-        *,
-        workspace_id: str,
+        self, session_id: str, lock_id: str, *, workspace_id: str, actor_user_id: str
     ) -> bool:
         ws_id = _require_workspace_id(workspace_id)
         if not lock_id:
             raise ValueError("lock_id must be non-empty")
-        cursor = self.conn.cursor()
-        cursor.execute(
-            """
-            UPDATE sessions
-            SET active_turn_lock_id = ?
-            WHERE id = ? AND workspace_id = ? AND active_turn_lock_id IS NULL
-              AND EXISTS (SELECT 1 FROM workspaces WHERE id = ? AND status = 'active')
-            """,
-            (lock_id, session_id, ws_id, ws_id),
-        )
-        acquired = cursor.rowcount == 1
-        self.conn.commit()
-        return acquired
+        with immediate_transaction(self.conn):
+            require_workspace_action(self.conn, actor_user_id, ws_id, "write_message")
+            cursor = self.conn.execute(
+                """UPDATE sessions SET active_turn_lock_id = ?, active_turn_lock_owner_id = ?
+                   WHERE id = ? AND workspace_id = ? AND active_turn_lock_id IS NULL""",
+                (lock_id, actor_user_id, session_id, ws_id),
+            )
+            return cursor.rowcount == 1
 
     def release_turn_lock(
-        self,
-        session_id: str,
-        lock_id: str,
-        *,
-        workspace_id: str,
+        self, session_id: str, lock_id: str, *, workspace_id: str, actor_user_id: str
     ) -> bool:
         ws_id = _require_workspace_id(workspace_id)
-        cursor = self.conn.cursor()
-        cursor.execute(
-            """
-            UPDATE sessions
-            SET active_turn_lock_id = NULL
-            WHERE id = ? AND workspace_id = ? AND active_turn_lock_id = ?
-            """,
-            (session_id, ws_id, lock_id),
-        )
-        released = cursor.rowcount == 1
-        self.conn.commit()
-        return released
+        with immediate_transaction(self.conn):
+            require_workspace_action(self.conn, actor_user_id, ws_id, "write_message")
+            cursor = self.conn.execute(
+                """UPDATE sessions SET active_turn_lock_id = NULL, active_turn_lock_owner_id = NULL
+                   WHERE id = ? AND workspace_id = ? AND active_turn_lock_id = ?
+                     AND (active_turn_lock_owner_id = ? OR EXISTS (
+                         SELECT 1 FROM users WHERE id = ? AND role = 'owner' AND disabled_at IS NULL))""",
+                (session_id, ws_id, lock_id, actor_user_id, actor_user_id),
+            )
+            return cursor.rowcount == 1
 
     def add_message(
         self,
@@ -182,15 +150,17 @@ class SessionRepository:
         cursor = self.conn.cursor()
 
         with immediate_transaction(self.conn):
+            if role != "user" and (trusted_system is not True or role not in ("assistant", "system")):
+                raise PermissionError("Only trusted services can write assistant or system messages")
             if actor_user_id is None:
-                if trusted_system is not True or role not in ("system", "assistant"):
+                if role == "user":
                     raise PermissionError("An authenticated message actor is required")
                 require_active_workspace(self.conn, ws_id)
             else:
                 require_workspace_action(self.conn, actor_user_id, ws_id, "write_message")
 
             cursor.execute(
-                "SELECT id, workspace_id, active_turn_lock_id FROM sessions WHERE id = ? AND workspace_id = ?",
+                "SELECT active_turn_lock_id, active_turn_lock_owner_id FROM sessions WHERE id = ? AND workspace_id = ?",
                 (session_id, ws_id),
             )
             session_row = cursor.fetchone()
@@ -199,10 +169,12 @@ class SessionRepository:
 
             active_lock = session_row["active_turn_lock_id"]
             if active_lock is not None:
-                if lock_id != active_lock:
+                if lock_id != active_lock or (
+                    actor_user_id is not None and session_row["active_turn_lock_owner_id"] != actor_user_id
+                ):
                     raise PermissionError(f"Session {session_id} is locked by another turn")
             elif lock_id is not None:
-                raise PermissionError(f"Lock {lock_id} is not held on session {session_id}")
+                raise PermissionError(f"No active turn lock on session {session_id}")
 
             cursor.execute(
                 "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM messages WHERE session_id = ? AND workspace_id = ?",
@@ -249,17 +221,20 @@ class SessionRepository:
         message_id: str,
         *,
         workspace_id: str,
+        actor_user_id: str | None = None,
+        trusted_system: bool = False,
     ) -> Optional[MessageRecord]:
         ws_id = _require_workspace_id(workspace_id)
-        cursor = self.conn.cursor()
-        cursor.execute(
-            "SELECT * FROM messages WHERE id = ? AND workspace_id = ?",
-            (message_id, ws_id),
-        )
-        row = cursor.fetchone()
-        if row is None:
-            return None
-        return self._row_to_message(row)
+        with workspace_read(self.conn, ws_id, actor_user_id, trusted_system=trusted_system):
+            cursor = self.conn.cursor()
+            cursor.execute(
+                "SELECT * FROM messages WHERE id = ? AND workspace_id = ?",
+                (message_id, ws_id),
+            )
+            row = cursor.fetchone()
+            if row is None:
+                return None
+            return self._row_to_message(row)
 
     def list_session_messages(
         self,
@@ -268,19 +243,22 @@ class SessionRepository:
         workspace_id: str,
         limit: int = 100,
         offset: int = 0,
+        actor_user_id: str | None = None,
+        trusted_system: bool = False,
     ) -> list[MessageRecord]:
         ws_id = _require_workspace_id(workspace_id)
-        cursor = self.conn.cursor()
-        cursor.execute(
-            """
-            SELECT * FROM messages
-            WHERE session_id = ? AND workspace_id = ?
-            ORDER BY seq ASC
-            LIMIT ? OFFSET ?
-            """,
-            (session_id, ws_id, limit, offset),
-        )
-        return [self._row_to_message(row) for row in cursor.fetchall()]
+        with workspace_read(self.conn, ws_id, actor_user_id, trusted_system=trusted_system):
+            cursor = self.conn.cursor()
+            cursor.execute(
+                """
+                SELECT * FROM messages
+                WHERE session_id = ? AND workspace_id = ?
+                ORDER BY seq ASC
+                LIMIT ? OFFSET ?
+                """,
+                (session_id, ws_id, limit, offset),
+            )
+            return [self._row_to_message(row) for row in cursor.fetchall()]
 
     def search_messages(
         self,
@@ -288,9 +266,18 @@ class SessionRepository:
         query: str,
         session_id: Optional[str] = None,
         limit: int = 50,
+        *,
+        actor_user_id: str | None = None,
+        trusted_system: bool = False,
     ) -> list[MessageRecord]:
         """Workspace-scoped search using real FTS5 MATCH first, with escaped-LIKE fallback for literal punctuation."""
         ws_id = _require_workspace_id(workspace_id)
+        with workspace_read(self.conn, ws_id, actor_user_id, trusted_system=trusted_system):
+            return self._search_messages(ws_id, query, session_id, limit)
+
+    def _search_messages(
+        self, ws_id: str, query: str, session_id: str | None, limit: int
+    ) -> list[MessageRecord]:
         if not query:
             return []
         cursor = self.conn.cursor()

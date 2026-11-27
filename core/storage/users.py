@@ -11,6 +11,7 @@ import uuid
 from typing import Optional
 
 from .models import Role, UserRecord
+from .schema import immediate_transaction
 
 
 class UserRepository:
@@ -174,45 +175,21 @@ class UserRepository:
             for row in rows
         ]
 
-    def update_user_role(self, user_id: str, role: Role) -> Optional[UserRecord]:
-        """
-        Update a user's global role.
+    def _require_owner(self, actor_user_id: str) -> None:
+        if not self.has_global_role(actor_user_id, "owner"):
+            raise PermissionError("User administration requires an active global owner")
 
-        Args:
-            user_id: User ID.
-            role: New global role.
+    def update_user_role(self, user_id: str, role: Role, *, actor_user_id: str) -> Optional[UserRecord]:
+        with immediate_transaction(self.conn):
+            self._require_owner(actor_user_id)
+            self.conn.execute("UPDATE users SET role = ? WHERE id = ?", (role, user_id))
+            return self.get_user(user_id)
 
-        Returns:
-            Updated UserRecord if found, None otherwise.
-        """
-        user = self.get_user(user_id)
-        if user is None:
-            return None
-
-        cursor = self.conn.cursor()
-        cursor.execute("UPDATE users SET role = ? WHERE id = ?", (role, user_id))
-        self.conn.commit()
-
-        return self.get_user(user_id)
-
-    def disable_user(self, user_id: str) -> Optional[UserRecord]:
-        """
-        Mark a user as disabled.
-
-        Args:
-            user_id: User ID.
-
-        Returns:
-            Updated UserRecord if found, None otherwise.
-        """
-        cursor = self.conn.cursor()
-        cursor.execute(
-            "UPDATE users SET disabled_at = ? WHERE id = ?",
-            (time.time(), user_id),
-        )
-        self.conn.commit()
-
-        return self.get_user(user_id)
+    def disable_user(self, user_id: str, *, actor_user_id: str) -> Optional[UserRecord]:
+        with immediate_transaction(self.conn):
+            self._require_owner(actor_user_id)
+            self.conn.execute("UPDATE users SET disabled_at = ? WHERE id = ?", (time.time(), user_id))
+            return self.get_user(user_id)
 
     def has_global_role(self, user_id: str, required_role: Role) -> bool:
         """
@@ -231,4 +208,6 @@ class UserRepository:
 
         # Role hierarchy: owner > member > viewer
         role_order = {"owner": 2, "member": 1, "viewer": 0}
-        return role_order.get(user.role, -1) >= role_order.get(required_role, -1)  # type: ignore
+        if required_role not in role_order or user.role not in role_order:
+            return False
+        return role_order[user.role] >= role_order[required_role]

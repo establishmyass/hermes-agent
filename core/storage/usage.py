@@ -9,7 +9,7 @@ from typing import Optional
 
 from .models import UsageEntry
 from .schema import immediate_transaction
-from .workspaces import require_active_workspace, require_workspace_action
+from .workspaces import require_active_workspace, require_workspace_action, workspace_read
 
 
 def _require_workspace_id(workspace_id: Optional[str]) -> str:
@@ -39,12 +39,16 @@ class UsageRepository:
         session_id: Optional[str] = None,
         actor_user_id: Optional[str] = None,
         task: str = "main",
+        *,
+        trusted_system: bool = False,
     ) -> UsageEntry:
         ws_id = _require_workspace_id(workspace_id)
         cursor = self.conn.cursor()
 
         with immediate_transaction(self.conn):
             if actor_user_id is None:
+                if trusted_system is not True:
+                    raise PermissionError("An authenticated usage actor is required")
                 require_active_workspace(self.conn, ws_id)
             else:
                 require_workspace_action(self.conn, actor_user_id, ws_id, "write_message")
@@ -106,75 +110,89 @@ class UsageRepository:
     def get_total_cost_by_user(self, user_id: str, *, caller_user_id: str) -> float:
         return self._user_usage(user_id, caller_user_id)["total_cost_usd"]
 
-    def get_total_tokens_by_workspace(self, workspace_id: str) -> int:
+    def get_total_tokens_by_workspace(
+        self, workspace_id: str, *, actor_user_id: str | None = None, trusted_system: bool = False
+    ) -> int:
         ws_id = _require_workspace_id(workspace_id)
-        cursor = self.conn.cursor()
-        cursor.execute(
-            """
-            SELECT COALESCE(SUM(input_tokens + output_tokens + reasoning_tokens), 0) AS total
-            FROM usage_ledger
-            WHERE workspace_id = ?
-            """,
-            (ws_id,),
-        )
-        row = cursor.fetchone()
-        return row["total"] if row else 0
+        with workspace_read(self.conn, ws_id, actor_user_id, trusted_system=trusted_system):
+            cursor = self.conn.cursor()
+            cursor.execute(
+                """
+                SELECT COALESCE(SUM(input_tokens + output_tokens + reasoning_tokens), 0) AS total
+                FROM usage_ledger
+                WHERE workspace_id = ?
+                """,
+                (ws_id,),
+            )
+            row = cursor.fetchone()
+            return row["total"] if row else 0
 
-    def get_total_cost_by_workspace(self, workspace_id: str) -> float:
+    def get_total_cost_by_workspace(
+        self, workspace_id: str, *, actor_user_id: str | None = None, trusted_system: bool = False
+    ) -> float:
         ws_id = _require_workspace_id(workspace_id)
-        cursor = self.conn.cursor()
-        cursor.execute(
-            "SELECT COALESCE(SUM(estimated_cost_usd), 0.0) AS total FROM usage_ledger WHERE workspace_id = ?",
-            (ws_id,),
-        )
-        row = cursor.fetchone()
-        return row["total"] if row else 0.0
+        with workspace_read(self.conn, ws_id, actor_user_id, trusted_system=trusted_system):
+            cursor = self.conn.cursor()
+            cursor.execute(
+                "SELECT COALESCE(SUM(estimated_cost_usd), 0.0) AS total FROM usage_ledger WHERE workspace_id = ?",
+                (ws_id,),
+            )
+            row = cursor.fetchone()
+            return row["total"] if row else 0.0
 
     def get_session_usage(
         self,
         session_id: str,
         workspace_id: str,
+        *,
+        actor_user_id: str | None = None,
+        trusted_system: bool = False,
     ) -> dict[str, int | float]:
         ws_id = _require_workspace_id(workspace_id)
-        cursor = self.conn.cursor()
-        cursor.execute(
-            """
-            SELECT
-                COALESCE(SUM(input_tokens + output_tokens + reasoning_tokens), 0) AS total_tokens,
-                COALESCE(SUM(estimated_cost_usd), 0.0) AS total_cost
-            FROM usage_ledger
-            WHERE session_id = ? AND workspace_id = ?
-            """,
-            (session_id, ws_id),
-        )
-        row = cursor.fetchone()
-        return {
-            "total_tokens": row["total_tokens"] if row else 0,
-            "total_cost_usd": row["total_cost"] if row else 0.0,
-        }
+        with workspace_read(self.conn, ws_id, actor_user_id, trusted_system=trusted_system):
+            cursor = self.conn.cursor()
+            cursor.execute(
+                """
+                SELECT
+                    COALESCE(SUM(input_tokens + output_tokens + reasoning_tokens), 0) AS total_tokens,
+                    COALESCE(SUM(estimated_cost_usd), 0.0) AS total_cost
+                FROM usage_ledger
+                WHERE session_id = ? AND workspace_id = ?
+                """,
+                (session_id, ws_id),
+            )
+            row = cursor.fetchone()
+            return {
+                "total_tokens": row["total_tokens"] if row else 0,
+                "total_cost_usd": row["total_cost"] if row else 0.0,
+            }
 
     def get_model_usage(
         self,
         model: str,
         workspace_id: str,
+        *,
+        actor_user_id: str | None = None,
+        trusted_system: bool = False,
     ) -> dict[str, int | float]:
         ws_id = _require_workspace_id(workspace_id)
-        cursor = self.conn.cursor()
-        cursor.execute(
-            """
-            SELECT
-                COALESCE(SUM(input_tokens + output_tokens + reasoning_tokens), 0) AS total_tokens,
-                COALESCE(SUM(estimated_cost_usd), 0.0) AS total_cost
-            FROM usage_ledger
-            WHERE model = ? AND workspace_id = ?
-            """,
-            (model, ws_id),
-        )
-        row = cursor.fetchone()
-        return {
-            "total_tokens": row["total_tokens"] if row else 0,
-            "total_cost_usd": row["total_cost"] if row else 0.0,
-        }
+        with workspace_read(self.conn, ws_id, actor_user_id, trusted_system=trusted_system):
+            cursor = self.conn.cursor()
+            cursor.execute(
+                """
+                SELECT
+                    COALESCE(SUM(input_tokens + output_tokens + reasoning_tokens), 0) AS total_tokens,
+                    COALESCE(SUM(estimated_cost_usd), 0.0) AS total_cost
+                FROM usage_ledger
+                WHERE model = ? AND workspace_id = ?
+                """,
+                (model, ws_id),
+            )
+            row = cursor.fetchone()
+            return {
+                "total_tokens": row["total_tokens"] if row else 0,
+                "total_cost_usd": row["total_cost"] if row else 0.0,
+            }
 
     def get_global_model_usage(
         self,
@@ -222,11 +240,18 @@ class UsageRepository:
     def get_usage_summary_by_user(self, user_id: str, *, caller_user_id: str) -> dict[str, int | float]:
         return dict(self._user_usage(user_id, caller_user_id))
 
-    def get_usage_summary_by_workspace(self, workspace_id: str) -> dict[str, int | float]:
-        return {
-            "total_tokens": self.get_total_tokens_by_workspace(workspace_id),
-            "total_cost_usd": self.get_total_cost_by_workspace(workspace_id),
-        }
+    def get_usage_summary_by_workspace(
+        self, workspace_id: str, *, actor_user_id: str | None = None, trusted_system: bool = False
+    ) -> dict[str, int | float]:
+        ws_id = _require_workspace_id(workspace_id)
+        with workspace_read(self.conn, ws_id, actor_user_id, trusted_system=trusted_system):
+            row = self.conn.execute(
+                """SELECT COALESCE(SUM(input_tokens + output_tokens + reasoning_tokens), 0) AS total_tokens,
+                          COALESCE(SUM(estimated_cost_usd), 0.0) AS total_cost_usd
+                   FROM usage_ledger WHERE workspace_id = ?""",
+                (ws_id,),
+            ).fetchone()
+            return dict(row)
 
     def check_budget(
         self,

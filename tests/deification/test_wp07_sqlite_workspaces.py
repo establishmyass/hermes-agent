@@ -13,6 +13,7 @@ Tests cover all 8 security fixes:
 
 from __future__ import annotations
 
+import errno
 import os
 import sqlite3
 import tempfile
@@ -23,6 +24,7 @@ import hmac
 import hashlib
 import shutil
 from contextlib import closing
+from functools import partial
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -104,7 +106,7 @@ class TestFix1UserDBLookupAndWorkspaceStatus:
             owner_user_id=owner.id,
         )
         workspaces_repo.add_workspace_member(ws.id, disabled_user.id, "editor", actor_user_id=owner.id)
-        users_repo.disable_user(disabled_user.id)
+        users_repo.disable_user(disabled_user.id, actor_user_id=owner.id)
 
         # Disabled user should be rejected and hidden from workspace listing
         assert not workspaces_repo.authorize_workspace_action(
@@ -291,11 +293,11 @@ class TestFix3WorkspaceScopingAndCrossTenantIsolation:
         )
 
         # Cross-workspace lookup should fail
-        result = sessions_repo.get_session(session1.id, workspace_id=ws2.id)
+        result = sessions_repo.get_session(session1.id, workspace_id=ws2.id, actor_user_id=user.id)
         assert result is None
 
         # Same-workspace lookup should succeed
-        result = sessions_repo.get_session(session1.id, workspace_id=ws1.id)
+        result = sessions_repo.get_session(session1.id, workspace_id=ws1.id, actor_user_id=user.id)
         assert result is not None
 
     def test_get_message_with_workspace_scoping(self, users_repo, workspaces_repo, sessions_repo):
@@ -326,11 +328,11 @@ class TestFix3WorkspaceScopingAndCrossTenantIsolation:
         )
 
         # Cross-workspace lookup should fail
-        result = sessions_repo.get_message(message.id, workspace_id=ws2.id)
+        result = sessions_repo.get_message(message.id, workspace_id=ws2.id, actor_user_id=user.id)
         assert result is None
 
         # Same-workspace lookup should succeed
-        result = sessions_repo.get_message(message.id, workspace_id=ws1.id)
+        result = sessions_repo.get_message(message.id, workspace_id=ws1.id, actor_user_id=user.id)
         assert result is not None
 
     def test_list_session_messages_with_workspace_scoping(
@@ -363,11 +365,11 @@ class TestFix3WorkspaceScopingAndCrossTenantIsolation:
         )
 
         # Cross-workspace query should return empty
-        result = sessions_repo.list_session_messages(session1.id, workspace_id=ws2.id)
+        result = sessions_repo.list_session_messages(session1.id, workspace_id=ws2.id, actor_user_id=user.id)
         assert len(result) == 0
 
         # Same-workspace query should succeed
-        result = sessions_repo.list_session_messages(session1.id, workspace_id=ws1.id)
+        result = sessions_repo.list_session_messages(session1.id, workspace_id=ws1.id, actor_user_id=user.id)
         assert len(result) == 1
 
     def test_acquire_turn_lock_with_workspace_scoping(
@@ -391,10 +393,10 @@ class TestFix3WorkspaceScopingAndCrossTenantIsolation:
         )
 
         # Cross-workspace lock must return False without touching session1
-        assert not sessions_repo.acquire_turn_lock(session1.id, "lock1", workspace_id=ws2.id)
+        assert not sessions_repo.acquire_turn_lock(session1.id, "lock1", workspace_id=ws2.id, actor_user_id=user.id)
 
         # Same-workspace lock should succeed
-        assert sessions_repo.acquire_turn_lock(session1.id, "lock1", workspace_id=ws1.id)
+        assert sessions_repo.acquire_turn_lock(session1.id, "lock1", workspace_id=ws1.id, actor_user_id=user.id)
 
     def test_usage_summary_with_workspace_scoping(self, users_repo, workspaces_repo, sessions_repo, usage_repo):
         """Usage summaries support workspace_id scoping."""
@@ -428,11 +430,11 @@ class TestFix3WorkspaceScopingAndCrossTenantIsolation:
         )
 
         # Get session usage should return data for ws1
-        ws1_usage = usage_repo.get_session_usage(session1.id, workspace_id=ws1.id)
+        ws1_usage = usage_repo.get_session_usage(session1.id, workspace_id=ws1.id, actor_user_id=user.id)
         assert ws1_usage["total_tokens"] == 150
 
         # Get session usage for different workspace should return 0
-        ws2_usage = usage_repo.get_session_usage(session1.id, workspace_id=ws2.id)
+        ws2_usage = usage_repo.get_session_usage(session1.id, workspace_id=ws2.id, actor_user_id=user.id)
         assert ws2_usage["total_tokens"] == 0
 
 
@@ -606,7 +608,7 @@ class TestFix5FTS5AndAutoVacuum:
         )
 
         # Search should find it
-        results = sessions_repo.search_messages(ws.id, "unique")
+        results = sessions_repo.search_messages(ws.id, "unique", actor_user_id=user.id)
         assert len(results) > 0
         assert results[0].content_text == "unique search term xyzabc"
 
@@ -638,7 +640,7 @@ class TestFix5FTS5AndAutoVacuum:
         )
 
         # Search with % should work
-        results = sessions_repo.search_messages(ws.id, "50%")
+        results = sessions_repo.search_messages(ws.id, "50%", actor_user_id=user.id)
         assert len(results) > 0
 
 
@@ -718,12 +720,10 @@ class TestFix6AtomicWipeAndImmutableAudit:
         workspaces_repo.wipe_workspace(ws.id, actor_user_id=user.id)
 
         # Verify workspace is marked wiped
-        wiped_ws = workspaces_repo.get_workspace(ws.id)
-        assert wiped_ws.status == "wiped"
+        assert temp_db.execute("SELECT status FROM workspaces WHERE id = ?", (ws.id,)).fetchone()[0] == "wiped"
 
         # Verify messages deleted
-        messages = sessions_repo.list_session_messages(session.id, workspace_id=ws.id)
-        assert len(messages) == 0
+        assert temp_db.execute("SELECT count(*) FROM messages WHERE session_id = ?", (session.id,)).fetchone()[0] == 0
 
         # Verify FTS5 cleared
         cursor = temp_db.cursor()
@@ -788,12 +788,12 @@ class TestFix7RaceFreeLockAndAtomicSequence:
 
         lock_id = "lock1"
         # First caller acquires
-        result1 = sessions_repo.acquire_turn_lock(session.id, lock_id, workspace_id=ws.id)
+        result1 = sessions_repo.acquire_turn_lock(session.id, lock_id, workspace_id=ws.id, actor_user_id=user.id)
         assert result1 is True
 
         # Second caller with same OR different lock_id must fail
-        assert sessions_repo.acquire_turn_lock(session.id, lock_id, workspace_id=ws.id) is False
-        result2 = sessions_repo.acquire_turn_lock(session.id, "lock2", workspace_id=ws.id)
+        assert sessions_repo.acquire_turn_lock(session.id, lock_id, workspace_id=ws.id, actor_user_id=user.id) is False
+        result2 = sessions_repo.acquire_turn_lock(session.id, "lock2", workspace_id=ws.id, actor_user_id=user.id)
         assert result2 is False
 
     def test_release_turn_lock_returns_from_rowcount(
@@ -817,14 +817,14 @@ class TestFix7RaceFreeLockAndAtomicSequence:
         )
 
         lock_id = "lock1"
-        sessions_repo.acquire_turn_lock(session.id, lock_id, workspace_id=ws.id)
+        sessions_repo.acquire_turn_lock(session.id, lock_id, workspace_id=ws.id, actor_user_id=user.id)
 
         # Release should succeed
-        result = sessions_repo.release_turn_lock(session.id, lock_id, workspace_id=ws.id)
+        result = sessions_repo.release_turn_lock(session.id, lock_id, workspace_id=ws.id, actor_user_id=user.id)
         assert result is True
 
         # Second release should fail (lock already released)
-        result = sessions_repo.release_turn_lock(session.id, lock_id, workspace_id=ws.id)
+        result = sessions_repo.release_turn_lock(session.id, lock_id, workspace_id=ws.id, actor_user_id=user.id)
         assert result is False
 
     def test_add_message_with_lock_enforces_lock_hold(
@@ -848,7 +848,7 @@ class TestFix7RaceFreeLockAndAtomicSequence:
         )
 
         lock_id = "lock1"
-        sessions_repo.acquire_turn_lock(session.id, lock_id, workspace_id=ws.id)
+        sessions_repo.acquire_turn_lock(session.id, lock_id, workspace_id=ws.id, actor_user_id=user.id)
 
         # add_message with omitted lock_id while locked must also fail
         with pytest.raises(PermissionError):
@@ -1172,7 +1172,7 @@ class TestGRBAC1Round2AdversarialRegressions:
         assert not workspaces_repo.verify_workspace_export(forged_path, signing_key=key)
 
     def test_wipe_retryable_on_hook_failure_and_blocks_post_wipe_memory_usage(
-        self, users_repo, workspaces_repo, usage_repo
+        self, users_repo, workspaces_repo, usage_repo, temp_db
     ):
         owner = users_repo.create_user("w_owner", "Owner", "owner")
         ws = workspaces_repo.create_workspace("retry-ws", "Retry", "engagement", owner.id)
@@ -1187,15 +1187,15 @@ class TestGRBAC1Round2AdversarialRegressions:
             workspaces_repo.wipe_workspace(ws.id, actor_user_id=owner.id, cleanup_hook=flaky_hook)
 
         # Workspace stays in 'wiping' and rejects new writes while retryable
-        assert workspaces_repo.get_workspace(ws.id).status == "wiping"
+        assert temp_db.execute("SELECT status FROM workspaces WHERE id = ?", (ws.id,)).fetchone()[0] == "wiping"
         with pytest.raises(PermissionError):
             workspaces_repo.set_memory(ws.id, "k", "v", actor_user_id=owner.id)
         with pytest.raises(PermissionError):
-            usage_repo.record_usage(ws.id, "p", "m", "openai_chat", input_tokens=10)
+            usage_repo.record_usage(ws.id, "p", "m", "openai_chat", input_tokens=10, trusted_system=True)
 
         # Retry succeeds and marks wiped
         workspaces_repo.wipe_workspace(ws.id, actor_user_id=owner.id, cleanup_hook=flaky_hook)
-        assert workspaces_repo.get_workspace(ws.id).status == "wiped"
+        assert temp_db.execute("SELECT status FROM workspaces WHERE id = ?", (ws.id,)).fetchone()[0] == "wiped"
 
     def test_audit_events_rejects_insert_or_replace_overwrite(
         self, users_repo, audit_repo, temp_db
@@ -1217,7 +1217,7 @@ class TestGRBAC1Round2AdversarialRegressions:
         owner = users_repo.create_user("go1", "Owner", "owner")
         member = users_repo.create_user("gm1", "Member", "member")
         ws = workspaces_repo.create_workspace("g-ws", "GWS", "team", owner.id)
-        usage_repo.record_usage(ws.id, "p", "gpt-5", "openai_responses", input_tokens=100, estimated_cost_usd=0.01)
+        usage_repo.record_usage(ws.id, "p", "gpt-5", "openai_responses", input_tokens=100, estimated_cost_usd=0.01, actor_user_id=owner.id)
 
         with pytest.raises(PermissionError):
             usage_repo.get_global_model_usage("gpt-5", actor_user_id=member.id)
@@ -1253,7 +1253,7 @@ def test_manage_members_requires_active_admin(private_workspace, users_repo, wor
     for actor in (target, editor, None, ""):
         with pytest.raises(PermissionError):
             add(ws.id, target, "admin", actor_user_id=actor)
-    users_repo.disable_user(admin)
+    users_repo.disable_user(admin, actor_user_id=owner)
     with pytest.raises(PermissionError):
         add(ws.id, target, "admin", actor_user_id=admin)
     assert workspaces_repo.get_workspace_role(ws.id, target) is None
@@ -1286,7 +1286,7 @@ def test_sensitive_operations_require_active_principal(private_workspace, worksp
     assert repo.get_memory(ws.id, "key", actor_user_id=viewer).content == "original"
     assert repo.list_memory(ws.id, actor_user_id=viewer) == {"key": "original"}
     assert not (tmp_path / "export.tgz").exists()
-    users_repo.disable_user(viewer)
+    users_repo.disable_user(viewer, actor_user_id=owner)
     with pytest.raises(PermissionError):
         repo.list_memory(ws.id, actor_user_id=viewer)
     assert repo.delete_memory(ws.id, "key", actor_user_id=owner)
@@ -1301,6 +1301,11 @@ def test_message_principal_and_session_binding(
     viewer = users_repo.create_user("viewer", "Viewer", "viewer").id
     workspaces_repo.add_workspace_member(ws.id, viewer, "admin", actor_user_id=owner)
     add = sessions_repo.add_message
+    editor = users_repo.create_user("editor", "Editor", "member").id
+    workspaces_repo.add_workspace_member(ws.id, editor, "editor", actor_user_id=owner)
+    for role in ("assistant", "system", "other"):
+        with pytest.raises(PermissionError):
+            add(session.id, ws.id, role, editor, "{}")
     with pytest.raises(TypeError):
         add(session.id, ws.id, "user", content_json="{}")
     for role in ("user", "system", "assistant"):
@@ -1338,6 +1343,11 @@ def test_usage_requires_authorized_writer_and_self_or_owner(
     member = users_repo.create_user("member", "Member", "member").id
     viewer = users_repo.create_user("viewer", "Viewer", "viewer").id
     workspaces_repo.add_workspace_member(ws.id, viewer, "editor", actor_user_id=owner)
+    with pytest.raises(PermissionError):
+        usage_repo.record_usage(ws.id, "p", "m", "w", input_tokens=100)
+    service_entry = usage_repo.record_usage(ws.id, "p", "m", "w", input_tokens=4, trusted_system=True)
+    assert service_entry.actor_user_id is None
+    assert usage_repo.get_total_tokens_by_workspace(ws.id, actor_user_id=owner) == 4
     for actor in (member, viewer, ""):
         with pytest.raises(PermissionError):
             usage_repo.record_usage(ws.id, "p", "m", "w", actor_user_id=actor)
@@ -1358,7 +1368,7 @@ def test_usage_requires_authorized_writer_and_self_or_owner(
             with pytest.raises(PermissionError):
                 query(member, caller_user_id=actor)
     for actor in (member, owner):
-        users_repo.disable_user(actor)
+        users_repo.disable_user(actor, actor_user_id=owner)
         with pytest.raises(PermissionError):
             usage_repo.record_usage(ws.id, "p", "m", "w", actor_user_id=actor)
         for query, _ in queries:
@@ -1389,7 +1399,7 @@ def test_wipe_wins_before_writer_acquires_lock(
             "delete": lambda: workspaces_repo.delete_memory(ws.id, "key", actor_user_id=owner),
             "member": lambda: workspaces_repo.add_workspace_member(ws.id, target, "editor", actor_user_id=owner),
             "usage": lambda: usage_repo.record_usage(ws.id, "p", "m", "w", actor_user_id=owner),
-            "unattributed_usage": lambda: usage_repo.record_usage(ws.id, "p", "m", "w"),
+            "unattributed_usage": lambda: usage_repo.record_usage(ws.id, "p", "m", "w", trusted_system=True),
         }
         temp_db.set_trace_callback(interleave)
         try:
@@ -1435,9 +1445,9 @@ def test_busy_checkpoint_keeps_wipe_retryable(private_workspace, workspaces_repo
         temp_db.execute("PRAGMA busy_timeout=0")
         with pytest.raises(sqlite3.OperationalError):
             workspaces_repo.wipe_workspace(ws.id, actor_user_id=owner)
-        assert workspaces_repo.get_workspace(ws.id).status == "wiping"
+        assert temp_db.execute("SELECT status FROM workspaces WHERE id = ?", (ws.id,)).fetchone()[0] == "wiping"
     workspaces_repo.wipe_workspace(ws.id, actor_user_id=owner)
-    assert workspaces_repo.get_workspace(ws.id).status == "wiped"
+    assert temp_db.execute("SELECT status FROM workspaces WHERE id = ?", (ws.id,)).fetchone()[0] == "wiped"
     actors = temp_db.execute("SELECT actor_user_id FROM audit_events WHERE action='wipe'")
     assert [row[0] for row in actors] == [owner]
 
@@ -1545,7 +1555,7 @@ def test_upgrade_populated_legacy_database_and_wipe(legacy_database, tmp_path, v
     with closing(setup_connection(db)) as legacy:
         legacy.execute(f"PRAGMA user_version={version}")
     with closing(initialize_database(db)) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
         assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         assert conn.execute("SELECT count(*) FROM messages_fts WHERE messages_fts MATCH 'legacyterm'").fetchone()[0] == 1
@@ -1561,7 +1571,7 @@ def test_upgrade_populated_legacy_database_and_wipe(legacy_database, tmp_path, v
         repo = WorkspaceRepository(conn, tmp_path)
         repo.wipe_workspace("ws", actor_user_id="u")
         assert not root.exists()
-        assert repo.get_workspace("ws").status == "wiped"
+        assert conn.execute("SELECT status FROM workspaces WHERE id='ws'").fetchone()[0] == "wiped"
         assert conn.execute(matches, ("updatedterm",)).fetchone()[0] == 0
         assert conn.execute("SELECT actor_user_id FROM audit_events WHERE action='wipe'").fetchone()[0] == "u"
 
@@ -1608,3 +1618,166 @@ def test_file_io_keeps_open_parent_when_directory_is_replaced(
         workspaces_repo.write_workspace_file(ws, "parent/leaf", b"changed", actor_user_id=owner)
         assert (saved / "leaf").read_bytes() == b"changed"
     assert (parent / "leaf").read_bytes() == b"replacement"
+
+
+def test_private_workspace_reads_require_an_active_reader(
+    private_workspace, users_repo, workspaces_repo, sessions_repo, usage_repo, temp_db
+):
+    ws, owner = private_workspace
+    viewer = users_repo.create_user("reader", "Reader", "viewer").id
+    outsider = users_repo.create_user("outsider", "Outsider", "member").id
+    workspaces_repo.add_workspace_member(ws.id, viewer, "viewer", actor_user_id=owner)
+    session = sessions_repo.create_session(ws.id, "Session", "solo", "always", owner)
+    message = sessions_repo.add_message(session.id, ws.id, "user", owner, "{}", "hello")
+    usage_repo.record_usage(ws.id, "p", "m", "w", session_id=session.id, actor_user_id=owner,
+                            input_tokens=5, estimated_cost_usd=0.5)
+    summary = {"total_tokens": 5, "total_cost_usd": 0.5}
+    reads = (
+        (partial(workspaces_repo.get_workspace, ws.id), ws),
+        (partial(sessions_repo.get_session, session.id, workspace_id=ws.id), session),
+        (partial(sessions_repo.list_sessions, ws.id), [session]),
+        (partial(sessions_repo.get_message, message.id, workspace_id=ws.id), message),
+        (partial(sessions_repo.list_session_messages, session.id, workspace_id=ws.id), [message]),
+        (partial(sessions_repo.search_messages, ws.id, "hello"), [message]),
+        (partial(usage_repo.get_total_tokens_by_workspace, ws.id), 5),
+        (partial(usage_repo.get_total_cost_by_workspace, ws.id), 0.5),
+        (partial(usage_repo.get_session_usage, session.id, ws.id), summary),
+        (partial(usage_repo.get_model_usage, "m", ws.id), summary),
+        (partial(usage_repo.get_usage_summary_by_workspace, ws.id), summary),
+    )
+    for read, expected in reads:
+        assert read(actor_user_id=viewer) == read(trusted_system=True) == expected
+        for credentials in ({}, {"actor_user_id": outsider}, {"actor_user_id": ""}):
+            with pytest.raises(PermissionError):
+                read(**credentials)
+    users_repo.disable_user(viewer, actor_user_id=owner)
+    for read, _ in reads:
+        with pytest.raises(PermissionError):
+            read(actor_user_id=viewer)
+    with temp_db:
+        temp_db.execute("UPDATE workspaces SET status='archived' WHERE id=?", (ws.id,))
+    for read, _ in reads:
+        for credentials in ({"actor_user_id": owner}, {"trusted_system": True}):
+            with pytest.raises(PermissionError):
+                read(**credentials)
+
+
+def test_turn_lock_is_private_and_owned(private_workspace, users_repo, workspaces_repo, sessions_repo):
+    ws, owner = private_workspace
+    holder = users_repo.create_user("holder", "Holder", "member").id
+    peer = users_repo.create_user("peer", "Peer", "member").id
+    viewer = users_repo.create_user("viewer", "Viewer", "viewer").id
+    for user, role in ((holder, "editor"), (peer, "editor"), (viewer, "viewer")):
+        workspaces_repo.add_workspace_member(ws.id, user, role, actor_user_id=owner)
+    session = sessions_repo.create_session(ws.id, "Room", "team_room", "always", holder)
+    token = "private-turn-token"
+    acquire = partial(sessions_repo.acquire_turn_lock, session.id, token, workspace_id=ws.id)
+    release = partial(sessions_repo.release_turn_lock, session.id, workspace_id=ws.id)
+    with pytest.raises(PermissionError):
+        acquire(actor_user_id=viewer)
+    assert acquire(actor_user_id=holder)
+    listed = sessions_repo.list_sessions(ws.id, actor_user_id=viewer)
+    fetched = sessions_repo.get_session(session.id, workspace_id=ws.id, actor_user_id=viewer)
+    assert listed == [fetched]
+    assert fetched.has_active_turn_lock and token not in vars(fetched).values()
+    with pytest.raises(PermissionError):
+        release(token, actor_user_id=viewer)
+    assert not release(token, actor_user_id=peer)
+    assert not release("different-token", actor_user_id=owner)
+    with pytest.raises(PermissionError):
+        sessions_repo.add_message(session.id, ws.id, "user", peer, "{}", lock_id=token)
+    assert release(token, actor_user_id=holder)
+    assert acquire(actor_user_id=holder)
+    users_repo.disable_user(holder, actor_user_id=owner)
+    with pytest.raises(PermissionError):
+        release(token, actor_user_id=holder)
+    assert release(token, actor_user_id=owner)
+    assert not sessions_repo.get_session(session.id, workspace_id=ws.id, actor_user_id=viewer).has_active_turn_lock
+
+
+def test_v2_lock_migration_preserves_live_locks(private_workspace, users_repo, workspaces_repo, sessions_repo, temp_db):
+    ws, owner = private_workspace
+    writer = users_repo.create_user("writer", "Writer", "member").id
+    workspaces_repo.add_workspace_member(ws.id, writer, "editor", actor_user_id=owner)
+    session = sessions_repo.create_session(ws.id, "Old session", "solo", "always", writer)
+    db = temp_db.execute("PRAGMA database_list").fetchone()["file"]
+    with temp_db:
+        temp_db.execute("ALTER TABLE sessions DROP COLUMN active_turn_lock_owner_id")
+        temp_db.execute("UPDATE sessions SET active_turn_lock_id='legacy' WHERE id=?", (session.id,))
+        temp_db.execute("PRAGMA user_version=2")
+    with closing(initialize_database(db)) as conn:
+        repo = SessionRepository(conn)
+        assert not repo.release_turn_lock(session.id, "legacy", workspace_id=ws.id, actor_user_id=writer)
+        assert repo.release_turn_lock(session.id, "legacy", workspace_id=ws.id, actor_user_id=owner)
+        assert repo.acquire_turn_lock(session.id, "new", workspace_id=ws.id, actor_user_id=writer)
+    with closing(initialize_database(db)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert SessionRepository(conn).release_turn_lock(session.id, "new", workspace_id=ws.id, actor_user_id=writer)
+
+
+def test_user_administration_requires_active_global_owner(users_repo):
+    owner = users_repo.create_user("owner", "Owner", "owner").id
+    former = users_repo.create_user("former", "Former", "owner").id
+    member = users_repo.create_user("member", "Member", "member").id
+    users_repo.disable_user(former, actor_user_id=owner)
+    assert not users_repo.has_global_role(owner, "unknown")
+    for actor in (member, former, "missing"):
+        with pytest.raises(PermissionError):
+            users_repo.update_user_role(member, "owner", actor_user_id=actor)
+        with pytest.raises(PermissionError):
+            users_repo.disable_user(owner, actor_user_id=actor)
+    assert users_repo.get_user(member).role == "member"
+    assert users_repo.update_user_role(member, "viewer", actor_user_id=owner).role == "viewer"
+    assert users_repo.disable_user(member, actor_user_id=owner).disabled_at is not None
+
+
+@pytest.mark.parametrize("error_number", [errno.EACCES, errno.EIO])
+def test_lstat_error_aborts_export_and_leaves_wipe_retryable(
+    private_workspace, workspaces_repo, sessions_repo, temp_db, tmp_path, monkeypatch, error_number
+):
+    ws, owner = private_workspace
+    root = Path(ws.root_path)
+    archive = tmp_path / "export.tgz"
+    session = sessions_repo.create_session(ws.id, "Keep until cleanup", "solo", "always", owner)
+    lstat = os.lstat
+
+    def denied(path, **kwargs):
+        if path in (root, root / "files"):
+            raise OSError(error_number, "fixture lstat failure")
+        return lstat(path, **kwargs)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(os, "lstat", denied)
+        with pytest.raises(OSError) as export_error:
+            workspaces_repo.export_workspace(ws.id, archive, b"key", actor_user_id=owner)
+        with pytest.raises(OSError) as wipe_error:
+            workspaces_repo.wipe_workspace(ws.id, actor_user_id=owner)
+        assert export_error.value.errno == wipe_error.value.errno == error_number
+    assert not archive.exists()
+    assert root.is_dir()
+    assert temp_db.execute("SELECT status FROM workspaces WHERE id=?", (ws.id,)).fetchone()[0] == "wiping"
+    assert temp_db.execute("SELECT id FROM sessions WHERE id=?", (session.id,)).fetchone()
+    assert not temp_db.execute("SELECT id FROM audit_events WHERE workspace_id=? AND action='wipe'", (ws.id,)).fetchone()
+    workspaces_repo.wipe_workspace(ws.id, actor_user_id=owner)
+    assert not root.exists()
+
+
+def test_file_io_and_export_reject_hardlinks(private_workspace, workspaces_repo, tmp_path):
+    ws, owner = private_workspace
+    outside = Path(ws.root_path).parent / "original"
+    outside.write_bytes(b"fixture contents")
+    files = Path(ws.root_path) / "files"
+    (files / "linked").hardlink_to(outside)
+    (files / "regular").write_bytes(b"regular")
+    with pytest.raises(PermissionError):
+        workspaces_repo.read_workspace_file(ws, "linked", actor_user_id=owner)
+    with pytest.raises(PermissionError):
+        workspaces_repo.write_workspace_file(ws, "linked", b"replacement", actor_user_id=owner)
+    with pytest.raises(PermissionError):
+        workspaces_repo.open_workspace_file_fd(ws, "linked", flags=os.O_WRONLY | os.O_TRUNC, actor_user_id=owner)
+    assert outside.read_bytes() == b"fixture contents"
+    archive = tmp_path / "single-links.tgz"
+    workspaces_repo.export_workspace(ws.id, archive, b"key", actor_user_id=owner)
+    assert workspaces_repo.verify_workspace_export(archive, b"key")
+    with tarfile.open(archive) as tar:
+        assert [name for name in tar.getnames() if name.startswith("files/")] == ["files/regular"]
