@@ -7,7 +7,7 @@
 ## Contract A — Go VPS Host Broker (Unix Socket RPC & Tier 2 Auth)
 
 ### A.1 Transport & Host Isolation
-- **Socket path (host):** `/run/agent-broker/broker.sock` (bind-mounted read-write into container at `/run/agent-broker/broker.sock`; parent directory owned by `broker:agent-container`, mode `0750`, socket `0660`).
+- **Socket path (host):** `/run/agent-broker/broker.sock`. Bind-mount the **parent directory** `/run/agent-broker:/run/agent-broker` into the container (NEVER bind-mount the individual `.sock` file, so broker restarts that recreate the socket inode never leave a running container pinned to a stale inode). Parent directory owned by `broker:agent-container`, mode `0750`, socket `0660`.
 - **Framing:** Newline-delimited JSON-RPC 2.0 (max frame size `1 MiB`, hard read/write timeout `30s`, streaming logs capped at `64 KiB/chunk`).
 - **No ambient privilege leakage:** The broker reads its static policy from `/etc/agent-broker/policy.yaml` (owned `root:root`, mode `0640`, NOT mounted into the container). The container can NEVER modify broker policy.
 
