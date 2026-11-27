@@ -17,14 +17,17 @@ import re
 import sys
 import threading
 import types
-from contextlib import contextmanager
-from functools import wraps
+from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import asdict
+from functools import cached_property, wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Union
 
 from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
 from registration_lifecycle import replacement_coordinator
-from hermes_cli.plugins_discovery import ENTRY_POINTS_GROUP, _select_entry_point_group
+from core.kernel import PermissionSet, ServiceKernel
+from core.kernel.loader import PluginLoader, builtin_plugin_directory
+from hermes_cli.plugins_auto_update import plugin_update_lock
 from hermes_cli.plugins_manifest import PluginManifest, manifest_key, portable_mcp_server_name, validate_config_schema
 from hermes_cli.plugins_state import _plugin_settings_entry
 
@@ -47,8 +50,6 @@ _MAX_ABANDONED_LOADERS = 8
 _LOADER_THREAD_PREFIX = "plugin-load:"  # names each deadline-bounded load worker; the re-arm guard matches it
 _ABANDONED_LOADERS: list[threading.Thread] = []
 _ABANDONED_LOADERS_LOCK = threading.Lock()
-# Guards creating a manager's plugin host, so concurrent first callers share one host process.
-_PLUGIN_HOST_CREATE_LOCK = threading.Lock()
 # PluginContexts of the outermost deadline-bounded load; set only inside its worker.
 _IN_PLUGIN_LOAD: contextvars.ContextVar[Optional[list[PluginContext]]] = contextvars.ContextVar(
     "hermes_plugin_load_scope", default=None,
@@ -307,6 +308,29 @@ def adopt_published_dependencies() -> bool:
     except (OSError, RuntimeError, ValueError):  # unreadable selection: keep the restart remedy
         logger.debug("dependency generation adoption failed", exc_info=True)
         return False
+
+
+class _HermesKernel(ServiceKernel):
+    """Publish Cordis tools to this manager. Private Hermes lifecycle events stay local."""
+
+    def __init__(self, manager):
+        super().__init__()
+        self.manager = manager
+
+    def _context(self, plugin_id):
+        from hermes_cli.plugins import PluginContext
+        return PluginContext(PluginManifest(name=plugin_id, source="isolated"), self.manager)
+
+    def _register_tool(self, plugin_id, spec):
+        with ExitStack() as cleanup, _plugin_home_scope(self.manager.home_path):
+            cleanup.callback(super()._register_tool(plugin_id, spec))
+            schema = {"name": spec.name, "description": spec.description, "parameters": spec.parameters}
+            registration = self._context(plugin_id).register_tool(
+                spec.name, f"isolated.{plugin_id}", schema, spec.handler)
+            if registration is None:
+                raise PermissionError("tool name already registered")
+            cleanup.callback(registration.dispose)
+            return cleanup.pop_all().close
 
 
 class PluginLoaderMixin:
@@ -590,6 +614,21 @@ class PluginLoaderMixin:
             "Loading plugin '%s' (source=%s, kind=%s, path=%s)",
             plugin_key, manifest.source, manifest.kind, manifest.path,
         )
+        if not builtin_plugin_directory(manifest.source, manifest.path):
+            try:
+                if manifest.source == "entrypoint" or not manifest.path:
+                    raise PermissionError("isolated plugins require an installed plugin.yaml directory")
+                directory = Path(manifest.path)
+                installed = manifest.source == "user" and directory.parent == self.home_path / "plugins"
+                with plugin_update_lock(directory) if installed else nullcontext():
+                    grants = self._installed_grant(directory) if installed else {}
+                    self._mount_isolated(directory, manifest, grants)
+                loaded.enabled = True
+            except Exception as exc:
+                loaded.error = _load_error_text(exc)
+                logger.warning("Failed to mount isolated plugin %s: %s", plugin_key, loaded.error)
+            self._plugins[plugin_key] = loaded
+            return
         if manifest.portable:
             self._load_portable_plugin(manifest, loaded)
             return
@@ -601,38 +640,24 @@ class PluginLoaderMixin:
             self._plugins[plugin_key] = loaded
             return
         registration_start = len(self._registration_order)
-        module_name = self._policy_module_name(manifest)
+        module_name = self._directory_module_name(manifest)
         self._track_tool_override_policy(manifest, module_name)
         ctx = PluginContext(manifest, self)
-        in_host = self._runs_in_plugin_host(manifest)
 
         def _import_and_register() -> bool:
             """Import + register() — the part a plugin controls, so the part the deadline covers."""
             # Declared language packs register before any plugin code runs, inside the same ledger slice
             # so a failing register() unwinds them too.
             self._register_declared_locales(manifest, ctx)
-            if in_host and not self._is_manifest_only_language_pack(manifest):
-                self._plugin_host().load(manifest, ctx, module_name=module_name,
-                                         entrypoint=manifest.source not in {"user", "project"})
-                return True
             # Reuse a deferred platform's already-imported package so its body doesn't run twice.
             # See #78050.
             module = self._predeclared_modules.pop(plugin_key, None)
-            if module is None and manifest.source in {"user", "project", "bundled"}:
+            if module is None:
                 if self._is_manifest_only_language_pack(manifest):
-                    return True  # pure pack: locales/ is the whole plugin, no register() to run
+                    return True
                 module = self._load_directory_module(manifest, module_name=module_name)
-            elif module is None:
-                module = self._load_entrypoint_module(manifest)
-            register_fn = None
-            if module is not None and not isinstance(module, types.ModuleType) and callable(module):
-                # An entry point declared as ``module:function`` resolves to the function object itself via
-                # ``ep.load()``, not its module (#72052).
-                register_fn = module
-                module = sys.modules.get(getattr(register_fn, "__module__", ""))
             loaded.module = module
-            if register_fn is None:
-                register_fn = getattr(module, "register", None)
+            register_fn = getattr(module, "register", None)
             if register_fn is None:
                 loaded.error = "no register() function"
                 logger.warning("Plugin '%s' has no register() function", manifest.name)
@@ -690,28 +715,55 @@ class PluginLoaderMixin:
                 logger.warning("Plugin '%s' declares provides_locales %r but %s has no %s.yaml",
                                manifest.name, lang_id, locales_dir, lang_id)
 
-    def _runs_in_plugin_host(self, manifest: PluginManifest) -> bool:
-        """``plugins.isolation: host`` sends every non-bundled Python plugin to the profile's host."""
-        from hermes_cli.plugin_isolation import ISOLATION_HOST, isolation_mode
-        return manifest.source != "bundled" and isolation_mode() == ISOLATION_HOST
+    @cached_property
+    def isolated_plugins(self):
+        return PluginLoader(_HermesKernel(self))
 
-    def _plugin_host(self) -> Any:
-        """This manager's plugin host (one process per profile home), created on first use. Creation
-        is atomic, so concurrent first callers share one host (which starts its process once); a
-        failed creation stores nothing, and the next caller tries again."""
-        host = getattr(self, "_plugin_host_instance", None)
-        if host is None:
-            from hermes_cli.plugin_host import PluginHost
-            with _PLUGIN_HOST_CREATE_LOCK:
-                host = getattr(self, "_plugin_host_instance", None)
-                if host is None:
-                    host = self._plugin_host_instance = PluginHost(self)
+    @staticmethod
+    def _installed_grant(directory):
+        from hermes_cli.plugins_cmd_git import _read_install_metadata
+        record = _read_install_metadata().get(directory.name) or {}
+        grant = record.get("isolated_grant")
+        if not grant or grant["revision"] != record.get("revision"):
+            return {}
+        return {"approved_permissions": PermissionSet(**grant["permissions"]),
+                "expected_id": grant["id"], "owner_granted_tier1": grant["owner_granted_tier1"] is True}
+
+    def _mount_isolated(self, directory, manifest, grants):
+        host = self.isolated_plugins.mount(directory, **grants)
+        owner = manifest or PluginManifest(name=host.manifest.id, source="isolated")
+        self._track_registration(owner, "isolated_host", host.manifest.id,
+                                 lambda: self.isolated_plugins.unmount(host.manifest.id))
         return host
 
-    def _running_plugin_host(self) -> Any:
-        """This manager's plugin host when its process is running, else None (never creates one)."""
-        host = getattr(self, "_plugin_host_instance", None)
-        return host if host is not None and host.alive else None
+    def mount_isolated(self, directory, *, approved_permissions, owner_granted_tier1=False):
+        """Mount an explicitly approved plugin. Retain grants for this installed repo revision."""
+        from hermes_cli.plugins_cmd_git import _install_metadata_lock, _read_install_metadata, _write_install_metadata
+        directory = Path(directory).absolute()
+        grants = dict(approved_permissions=approved_permissions, owner_granted_tier1=owner_granted_tier1)
+        with self._discovery_lock, _plugin_home_scope(self.home_path):
+            if directory.parent != self.home_path / "plugins":
+                return self._mount_isolated(directory, None, grants)
+            with plugin_update_lock(directory), _install_metadata_lock():
+                records = _read_install_metadata()
+                record = records.get(directory.name) or {}
+                host = self._mount_isolated(directory, None, grants)
+                if record.get("revision"):
+                    record["isolated_grant"] = {"id": host.manifest.id, "revision": record["revision"],
+                                                "permissions": asdict(host.manifest.permissions),
+                                                "owner_granted_tier1": owner_granted_tier1 is True}
+                    try:
+                        _write_install_metadata(records)
+                    except BaseException:
+                        self.unload(host.manifest.id)
+                        raise
+                return host
+
+    def _plugin_host(self):
+        raise PermissionError("shared legacy plugin hosts are retired; use mount_isolated")
+
+    def _running_plugin_host(self):
+        return None
 
     def _track_tool_override_policy(self, manifest: PluginManifest, module_name: str) -> None:
         """Install the plugin's tool-override policy in tools.registry as a ledger-owned lease."""
@@ -823,19 +875,13 @@ class PluginLoaderMixin:
             digest = hashlib.sha256(self.scope_key.encode("utf-8")).hexdigest()[:12]
             return f"{bare_name}__home_{digest}"
 
-    def _policy_module_name(self, manifest: PluginManifest) -> str:
-        """Return the module prefix whose callbacks inherit plugin policy."""
-        if manifest.source == "entrypoint" and manifest.path:
-            module_name = str(manifest.path).partition(":")[0].strip()
-            if module_name:
-                return module_name
-        return self._directory_module_name(manifest)
-
     def _load_directory_module(
         self, manifest: PluginManifest, *, module_name: Optional[str] = None,
     ) -> types.ModuleType:
         """Import a directory plugin as ``hermes_plugins.<slug>`` (slug from ``manifest.key`` so
         ``image_gen/openai`` cannot collide with ``tts/openai``)."""
+        if not builtin_plugin_directory(manifest.source, manifest.path):
+            raise PermissionError("in-process imports require a builtin plugin")
         plugin_dir = Path(manifest.path)  # type: ignore[arg-type]
         init_file = plugin_dir / "__init__.py"
         if not init_file.exists():
@@ -867,11 +913,3 @@ class PluginLoaderMixin:
             _evict_modules(module_name)
             raise
         return module
-
-    def _load_entrypoint_module(self, manifest: PluginManifest) -> types.ModuleType | Callable[..., Any]:
-        """Load a pip-installed plugin via its entry-point reference: the module for a bare ``module`` target,
-        the referenced attribute (normally ``register``) for the ``module:function`` form."""
-        for ep in _select_entry_point_group(importlib.metadata.entry_points(), ENTRY_POINTS_GROUP):
-            if ep.name == manifest.name:
-                return ep.load()
-        raise ImportError(f"Entry point '{manifest.name}' not found in group '{ENTRY_POINTS_GROUP}'")

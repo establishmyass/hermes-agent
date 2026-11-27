@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple, Union
 
+from core.kernel.loader import builtin_plugin_directory, read_plugin_metadata
 from utils import fast_safe_load
 from hermes_cli.plugin_capabilities import parse_declared_capabilities as _parse_declared_capabilities
 
@@ -298,18 +299,6 @@ def _detect_kind_from_source(source_text: str) -> Optional[str]:
     return None
 
 
-def _read_source_from_origin(origin: Optional[str], limit: int = 8192) -> str:
-    """First ``limit`` chars of a module's source (``.pyc`` mapped back to ``.py``); "" on failure."""
-    try:
-        if origin and origin.endswith((".pyc", ".pyo")):
-            origin = importlib.util.source_from_cache(origin)
-        if not origin or not origin.endswith(".py"):
-            return ""
-        return Path(origin).read_text(encoding="utf-8-sig", errors="replace")[:limit]
-    except Exception:
-        return ""
-
-
 def resolve_module_origin(module_name: str) -> Optional[str]:
     """Return a module's source path WITHOUT importing it, or ``None``. ``find_spec`` on a dotted name imports
     the parent package, so only the top-level name uses it; remaining segments are walked through
@@ -345,11 +334,6 @@ def resolve_module_origin(module_name: str) -> Optional[str]:
         return None
     except Exception:
         return None
-
-
-def _resolve_module_source(module_name: str, limit: int = 8192) -> str:
-    """First ``limit`` chars of a module's source without importing it ("" when unresolvable)."""
-    return _read_source_from_origin(resolve_module_origin(module_name), limit)
 
 
 def manifest_key(manifest: PluginManifest) -> str:
@@ -553,6 +537,14 @@ def parse_manifest_file(
 ) -> Optional[PluginManifest]:
     """Parse one ``plugin.yaml`` into a :class:`PluginManifest`; ``None`` (warned) on failure."""
     try:
+        if not builtin_plugin_directory(source, plugin_dir):
+            data = read_plugin_metadata(plugin_dir)
+            name = data.get("id", data.get("name", plugin_dir.name))
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("invalid external plugin name")
+            return PluginManifest(name=name, key=f"{prefix}/{plugin_dir.name}" if prefix else name,
+                                  version=str(data.get("version", "")), description=str(data.get("description", "")),
+                                  source=source, path=str(plugin_dir), requires_hermes=str(data.get("requires_hermes", "")))
         if yaml is None:
             logger.warning("ruamel.yaml not installed – cannot load %s", manifest_file)
             return None
@@ -561,6 +553,8 @@ def parse_manifest_file(
             logger.warning("Failed to parse %s: top level must be a mapping, got %s (#14066)",
                            manifest_file, type(data).__name__)
             return None
+        if data.get("tier") == "isolated":
+            return PluginManifest(name=data.get("id", plugin_dir.name), source="isolated", path=str(plugin_dir))
         name = data.get("name", plugin_dir.name)
         key = f"{prefix}/{plugin_dir.name}" if prefix else name
         kind = _manifest_kind(data, key, plugin_dir)

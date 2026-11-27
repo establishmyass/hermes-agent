@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, List, Optional, Tuple
 
+from core.kernel.loader import builtin_plugin_directory
+
 _log = logging.getLogger(__name__)
 
 _MODULE_LOAD_LOCKS: dict[str, threading.RLock] = {}
@@ -261,12 +263,8 @@ def load_plugin_module(module_name: str, plugin_dir: Path, *, parents: tuple[str
     init_file = plugin_dir / "__init__.py"
     if not init_file.exists():
         return None
-    if synthetic_namespace:  # user code: never imported in-process under plugins.isolation: host
-        from hermes_cli.plugin_isolation import in_process_import_refusal
-        refusal = in_process_import_refusal(f"plugin {plugin_dir.name!r} (loaded as {module_name})")
-        if refusal:
-            logger.warning("%s", refusal)
-            return None
+    if synthetic_namespace or not builtin_plugin_directory("bundled", plugin_dir):
+        raise PermissionError("external providers must be installed through the isolated plugin loader")
     # _new_module publishes a package shell before executing it so sibling relative
     # imports work. Serialize the complete load so another thread cannot observe
     # that half-built shell as a loaded plugin.

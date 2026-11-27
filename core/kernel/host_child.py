@@ -1,0 +1,180 @@
+"""Isolated interpreter entry point. Only plain data and local callback IDs cross stdio."""
+
+import asyncio
+import base64
+import ctypes
+import errno
+import importlib
+import inspect
+import itertools
+import os
+from pathlib import Path
+import resource
+import socket
+import sys
+import threading
+
+from core.kernel.host_wire import Channel
+from core.kernel.legacy_adapter import adapt
+from core.kernel.manifest import PluginManifest
+from core.kernel.types import PermissionSet
+
+
+def _limit_process_tree():
+    """Keep the address-space budget shared by all plugin threads."""
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    resource.setrlimit(resource.RLIMIT_AS, (512 << 20, 512 << 20))
+    lib = ctypes.CDLL("libseccomp.so.2")
+    lib.seccomp_init.argtypes = [ctypes.c_uint32]
+    lib.seccomp_init.restype = ctypes.c_void_p
+    lib.seccomp_load.argtypes = lib.seccomp_release.argtypes = [ctypes.c_void_p]
+
+    class ArgComparison(ctypes.Structure):
+        _fields_ = [("arg", ctypes.c_uint), ("op", ctypes.c_uint),
+                    ("mask", ctypes.c_uint64), ("value", ctypes.c_uint64)]
+
+    lib.seccomp_rule_add_array.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_uint, ctypes.POINTER(ArgComparison)]
+    rules = lib.seccomp_init(0x7fff0000)  # SCMP_ACT_ALLOW
+    if not rules:
+        raise RuntimeError("cannot initialize plugin process limits")
+    try:
+        # clone3 has an indirect flags argument. ENOSYS selects libc's clone fallback.
+        # s390 passes the clone flags in argument 1, other supported Linux ABIs in 0.
+        flag_arg = 1 if os.uname().machine.startswith("s390") else 0
+        thread_absent = ArgComparison(flag_arg, 7, 0x10000, 0)  # MASKED_EQ, CLONE_THREAD
+        for name, error, comparison in ((b"fork", errno.EPERM, None), (b"vfork", errno.EPERM, None),
+                                        (b"clone3", errno.ENOSYS, None), (b"clone", errno.EPERM, thread_absent)):
+            nr = lib.seccomp_syscall_resolve_name(name)
+            if nr == -1 or lib.seccomp_rule_add_array(
+                    rules, 0x50000 | error, nr, int(comparison is not None),
+                    ctypes.pointer(comparison) if comparison is not None else None) < 0:
+                raise RuntimeError("cannot install plugin process rule")
+        if lib.seccomp_load(rules) < 0:
+            raise RuntimeError("cannot apply plugin process limits")
+    finally:
+        lib.seccomp_release(rules)
+
+
+class ChildContext:
+    def __init__(self, channel, manifest):
+        self._channel = channel
+        self.manifest = manifest
+        self.plugin_id = manifest.id
+        self.handlers = {}
+        self.cleanup = []
+        self._ids = itertools.count(1)
+
+    def _rpc(self, operation, **params):
+        if threading.current_thread() is not threading.main_thread() or self._channel.origin is None:
+            raise PermissionError("ctx RPC requires an active plugin callback")
+        return self._channel.call(operation, params)
+
+    def _register(self, operation, handler=None, **params):
+        handle = next(self._ids)
+        self._rpc(operation, handle=handle, **params)
+        if handler is not None:
+            self.handlers[handle] = handler
+
+        def dispose():
+            self._rpc("dispose", handle=handle)
+            self.handlers.pop(handle, None)
+
+        return dispose
+
+    def register_tool(self, spec):
+        return self._register("register_tool", spec.handler, name=spec.name,
+                              description=spec.description, parameters=spec.parameters)
+
+    def register_route(self, spec):
+        return self._register("register_route", spec.handler, path=spec.path, method=spec.method)
+
+    def register_ui_slot(self, spec):
+        return self._register("register_ui_slot", slot_id=spec.slot_id, mode=spec.mode, config=spec.config)
+
+    def register_provider(self, kind, name, provider):
+        return self._register("register_provider", provider, kind=kind, name=name)
+
+    def on(self, event_name, handler):
+        def invoke(**kwargs):
+            params = inspect.signature(handler).parameters
+            if not any(p.kind == p.VAR_KEYWORD for p in params.values()):
+                kwargs = {k: v for k, v in kwargs.items() if k in params}
+            return handler(**kwargs)
+
+        return self._register("on", invoke, event=event_name)
+
+    def on_dispose(self, fn):
+        self.cleanup.append(fn)
+        return lambda: self.cleanup.remove(fn)
+
+    def read_workspace_file(self, path):
+        return base64.b64decode(self._rpc("read_workspace_file", path=path), validate=True)
+
+    def vps_broker_call(self, method, params):
+        return self._rpc("vps_broker_call", method=method, params=params)
+
+
+def main():
+    # Duplicate the protocol endpoint before plugin imports can print or read from stdin.
+    # Bubblewrap sets PWD and CPython may coerce LC_CTYPE during bootstrap.
+    os.environ.pop("PWD", None)
+    os.environ.pop("LC_CTYPE", None)
+    stream = socket.socket(fileno=os.dup(0))
+    with open(os.devnull, "r+b") as sink:
+        os.dup2(sink.fileno(), 0)
+        os.dup2(2, 1)
+    _limit_process_tree()
+    loop = asyncio.new_event_loop()
+    ctx = None
+    running = True
+
+    def finish(result):
+        return loop.run_until_complete(result) if inspect.isawaitable(result) else result
+
+    def dispatch(method, params):
+        nonlocal ctx, running
+        if method == "load" and ctx is None:
+            data = params["manifest"]
+            data["permissions"] = PermissionSet(**data["permissions"])
+            ctx = ChildContext(channel, PluginManifest(**data))
+            os.environ.update(params["secrets"])
+            module, _, entry = ctx.manifest.entry.partition(":")
+            root = Path("/plugin")
+            relative = Path(*module.split("."))
+            candidates = (root / relative / "__init__.py", (root / relative).with_suffix(".py"))
+            entry_file = next((f for f in candidates if f.is_file()), None)
+            if entry_file is None or not entry_file.resolve().is_relative_to(root):
+                raise PermissionError("entry must be a Python module inside the plugin checkout")
+            # Resolve the package before adding its directory for legacy absolute sibling imports.
+            package = importlib.import_module("plugin")
+            sys.path.append("/plugin")
+            mod = package if module == "__init__" else importlib.import_module("plugin." + module)
+            apply = getattr(mod, entry)
+            finish((adapt(apply) if params["legacy"] else apply)(ctx))
+        elif method == "invoke":
+            handler = ctx.handlers[params["handle"]]
+            if member := params.get("member"):
+                handler = getattr(handler, member)
+            return finish(handler(*params["args"], **params["kwargs"]))
+        elif method == "shutdown":
+            running = False
+            if ctx:
+                for fn in reversed(ctx.cleanup):
+                    finish(fn())
+        else:
+            raise ValueError("unknown plugin host request")
+
+    # /plugin is a package rooted at the read-only checkout (also supports namespace packages).
+    sys.path.append("/")
+    channel = Channel(stream, sys.argv[1], dispatch)
+    try:
+        while running:
+            channel.serve(channel.receive(None), None)
+    finally:
+        loop.close()
+        stream.close()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,11 +1,8 @@
-"""Hermes Plugin System — discovers, loads, and manages plugins.
+"""Hermes plugin discovery and scoped registrations.
 
-Sources, later overriding earlier on key collision: bundled ``<repo>/plugins/<name>/`` (``memory/``
-and ``context_engine/`` have their own discovery), user ``~/.hermes/plugins/<name>/``, project
-``./.hermes/plugins/<name>/`` (opt-in via ``HERMES_ENABLE_PROJECT_PLUGINS``), and pip packages in
-the ``hermes_agent.plugins`` entry-point group. A directory plugin needs a ``plugin.yaml`` manifest
-and an ``__init__.py`` exposing ``register(ctx)``. Plugins register callbacks for ``VALID_HOOKS``
-(core fires ``invoke_hook(name, **kwargs)``) and tools via ``PluginContext.register_tool()``.
+Bundled, user, and opted-in project directories supply plugin manifests. External
+directory plugins execute in the Cordis isolated host. The installer supplies an
+explicit permission grant for legacy register(ctx) packages.
 """
 
 from __future__ import annotations
@@ -526,15 +523,6 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
     def _discover_and_load_inner(self) -> None:
         """The actual discovery sweep — see :meth:`discover_and_load`."""
         manifests: list[PluginManifest] = self._collect_directory_manifests()
-        # Entry points are separate from the directory scan: the startup MCP probe must not import
-        # or register them.
-        # An installed directory plugin keeps its identity when its own pip dependency also ships an
-        # entry point under the same name (the pyproject wrapper shape): the directory is what the
-        # user installed, carries catalog provenance and is what update/remove act on.
-        directory_keys = {manifest_key(m) for m in manifests}
-        ep_manifests = [m for m in self._scan_entry_points() if manifest_key(m) not in directory_keys]
-        logger.debug("  entrypoints: %d manifest(s)", len(ep_manifests))
-        manifests.extend(ep_manifests)
         disabled = _get_disabled_plugins()
         enabled = _get_enabled_plugins()  # None = opt-in default (nothing enabled)
         stale_relay_keys = legacy_relay_plugin_keys(enabled)
@@ -641,10 +629,6 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
     ) -> list[PluginManifest]:
         """Read manifests under *path* (see :func:`scan_directory`)."""
         return scan_directory(path, source, skip_names=skip_names)
-
-    def _scan_entry_points(self) -> list[PluginManifest]:
-        """Read installed plugin entry points (see :func:`discover_entrypoint_manifests`)."""
-        return discover_entrypoint_manifests()
 
     def get_slack_action_handlers(self) -> list[tuple]:
         """``(action_id, callback, plugin_name)`` tuples for the Slack adapter to wire at connect."""

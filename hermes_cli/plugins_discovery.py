@@ -14,12 +14,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
+from core.kernel.loader import builtin_plugin_directory
 from hermes_constants import get_hermes_home
 from hermes_cli.config import cfg_get
 from hermes_cli.plugin_capabilities import VALID_CAPABILITY_IDS
 from hermes_cli.plugin_capabilities import parse_declared_capabilities as _parse_declared_capabilities
 from hermes_cli.plugins_manifest import (
-    PluginManifest, _detect_kind_from_source, manifest_key, _resolve_module_source,
+    PluginManifest, manifest_key,
     parse_manifest_file, portable_plugin_manifest,
 )
 from hermes_cli.relay_plugin_cutover import LEGACY_RELAY_PLUGIN_KEYS, RELAY_PLUGINS_CONFIG_ENV
@@ -70,8 +71,7 @@ def _select_entry_point_group(entry_points: Any, group: str) -> list:
 
 
 def discover_entrypoint_manifests() -> list[PluginManifest]:
-    """Return metadata-only manifests for installed entry-point plugins. Kind comes from an import-free source
-    scan (memory/model providers route to their own discovery). Capabilities come from the companion
+    """Return metadata-only entries for package inventory. Capabilities come from the companion
     ``hermes_agent.plugin_capabilities`` group (``<plugin-id>.<capability-id>`` entries pointing at the same
     object), so consent works without importing plugin code. Failures are isolated per entry point."""
     manifests: list[PluginManifest] = []
@@ -92,21 +92,11 @@ def discover_entrypoint_manifests() -> list[PluginManifest]:
                 name=ep.name, version=str(getattr(dist, "version", "") or ""),
                 description=str(metadata.get("Summary", "") or "") if metadata is not None else "",
                 source="entrypoint", path=ep.value, key=ep.name,
-                kind=_classify_entrypoint_value_kind(ep.value),
                 capabilities=_parse_declared_capabilities(capabilities, ep.name),
             ))
         except Exception as exc:
             logger.debug("Entry-point manifest for %r skipped: %s", getattr(ep, "name", "?"), exc)
     return manifests
-
-
-def _classify_entrypoint_value_kind(value: str) -> str:
-    """Classify an entry-point target by import-free source scan (unresolvable -> standalone)."""
-    try:
-        module_name = str(value).split(":", 1)[0].strip()
-        return (_detect_kind_from_source(_resolve_module_source(module_name)) if module_name else None) or "standalone"
-    except Exception:
-        return "standalone"
 
 
 def _get_disabled_plugins() -> set:
@@ -174,7 +164,7 @@ def scan_directory(
             manifest = parse_manifest_file(manifest_file, child, source, prefix)
             if manifest is not None:
                 manifests.append(manifest)
-        elif has_portable:
+        elif has_portable and builtin_plugin_directory(source, child):
             try:
                 manifests.append(portable_plugin_manifest(child, source, prefix))
             except Exception as exc:
