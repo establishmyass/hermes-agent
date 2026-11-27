@@ -153,7 +153,13 @@ def list_sender_deliveries(
     ``root`` is the install root (``bot_mode_probe._hermes_root``); ``profiles`` overrides the
     roster (``bot_mode_probe._roster``) for callers that already hold it. Settled replies drop
     off; failed ones stay for ``FAILED_VISIBLE_SECONDS``."""
-    from tools.bot_mode_probe import _handle, _roster
+    # WP-01: tools.bot_mode_probe was removed; using no-op probe functions
+    def _handle(root):
+        """No-op replacement for deleted tools.bot_mode_probe._handle."""
+        return None
+    def _roster(root):
+        """No-op replacement for deleted tools.bot_mode_probe._roster."""
+        return []
 
     now = time.time() if now is None else now
     author_id = f"bot:{sender}"

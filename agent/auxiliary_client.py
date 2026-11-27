@@ -2213,7 +2213,10 @@ def _endpoint_default_headers(
     elif base_url_host_matches(base_url, "integrate.api.nvidia.com"):
         headers = dict(build_nvidia_nim_headers(base_url))
     elif xai and base_url_host_matches(base_url, "x.ai"):
-        from tools.xai_http import hermes_xai_default_headers
+        # WP-01: tools.xai_http was removed; using no-op xai headers
+        def hermes_xai_default_headers():
+            """No-op replacement for deleted tools.xai_http.hermes_xai_default_headers."""
+            return {}
         headers = dict(hermes_xai_default_headers())
     else:
         headers = _profile_default_headers(provider) or {}
@@ -2908,7 +2911,10 @@ def _build_xai_oauth_aux_client(model: str) -> tuple[Optional[Any], Optional[str
         return None, None
     api_key, base_url = resolved
     logger.debug("Auxiliary client: xAI OAuth (%s via Responses API)", model)
-    from tools.xai_http import hermes_xai_default_headers
+    # WP-01: tools.xai_http was removed; using no-op xai headers
+    def hermes_xai_default_headers():
+        """No-op replacement for deleted tools.xai_http.hermes_xai_default_headers."""
+        return {}
     real_client = _create_openai_client(
         api_key=api_key, base_url=base_url, default_headers=hermes_xai_default_headers()
     )

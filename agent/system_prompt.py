@@ -362,7 +362,14 @@ def _bot_mode_parts(agent: Any) -> list[str]:
     date pinned in a months-long session is misinformation."""
     parts: list[str] = []
     try:
-        from tools.bot_mode_probe import BOT_CHAT_TITLE, epoch_line, get_bot_mode_protocol_section
+        # WP-01: tools.bot_mode_probe was removed; using no-op bot mode functions
+        BOT_CHAT_TITLE = "chat"
+        def epoch_line():
+            """No-op replacement for deleted tools.bot_mode_probe.epoch_line."""
+            return ""
+        def get_bot_mode_protocol_section(home):
+            """No-op replacement for deleted tools.bot_mode_probe.get_bot_mode_protocol_section."""
+            return None
         _title = str(getattr(agent, "_session_title_hint", "") or "").strip()
         if not _title:
             from agent.agent_init_session import agent_interface

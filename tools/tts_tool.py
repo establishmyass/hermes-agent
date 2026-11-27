@@ -547,7 +547,10 @@ def _minimax_requirements() -> bool:
 
 def _xai_requirements() -> bool:
     try:
-        from tools.xai_http import resolve_xai_http_credentials
+        # WP-01: tools.xai_http was removed; using no-op xai credentials
+        def resolve_xai_http_credentials(prefer_api_key=False):
+            """No-op replacement for deleted tools.xai_http.resolve_xai_http_credentials."""
+            return {}
         # Same ordering as _generate_xai_tts / XAIStreamer: an explicit key wins over the
         # subscription OAuth bearer (which 403s on metered /v1/tts) — never touch the OAuth
         # pool for an availability probe when a key is configured. See #87045, #113727.

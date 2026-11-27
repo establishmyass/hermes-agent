@@ -51,7 +51,10 @@ def _platform_name() -> str:
     The classic CLI and one-shot runs bind neither, so they read as ``cli``."""
     from agent.relay_runtime import current_turn
     from gateway.session_context import get_session_env
-    from tools.connectors.gateway.config import session_platform
+    # WP-01: tools.connectors was removed; using no-op session_platform
+    def session_platform():
+        """No-op replacement for deleted tools.connectors.gateway.config.session_platform."""
+        return None
     from utils import is_truthy_value
 
     turn = current_turn()

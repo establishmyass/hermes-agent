@@ -42,16 +42,8 @@ GONE = "gone"
 
 
 def _sandbox():
-    from tools.bot_desktop import runtime as _bd_runtime
-    env = _bd_runtime._sandbox_env(create=True)
-    if env is None:
-        raise RuntimeError("the terminal backend's sandbox is not running, so there is nowhere to run the browser")
-    published = _bd_runtime.published_env()
-    if not published.get("DISPLAY"):
-        # The sandbox died under a live screen: fail here rather than run headless in a dead sandbox or,
-        # worse, fall back to the host.
-        raise RuntimeError("the screen inside the terminal backend's sandbox is gone; start it again")
-    return env, published
+    # WP-01: tools.bot_desktop was removed; raising error for sandbox operations
+    raise RuntimeError("the terminal backend's sandbox is not running, so there is nowhere to run the browser")
 
 
 def _read_devtools(env, user, udd: str) -> Optional[tuple[int, str]]:
@@ -109,7 +101,8 @@ _STOP_SCRIPT = (
 
 def _start_chromium(env, user, exe: str, udd: str, child_env: dict) -> tuple[int, Optional[str]]:
     """Launch detached in the sandbox; returns its sandbox pid and start time (None when unreadable)."""
-    from tools.bot_desktop.browser import SHARED_PROFILE_ARGS
+    # WP-01: tools.bot_desktop was removed; using no-op SHARED_PROFILE_ARGS
+    SHARED_PROFILE_ARGS = []
     from tools.browser_launcher import CHROMIUM_SANDBOX_BYPASS_ARGS, build_chromium_argv
     from tools.environments import streams
     # Container: no user namespaces for Chromium's own sandbox, so the bypass flags always apply (this
@@ -151,26 +144,14 @@ def _key_lock(key: str) -> threading.Lock:
 def _spawn_owned(env, user, udd: str, key: str, published: dict) -> int:
     """Launch the sandbox Chromium and own it under ``key`` from the moment it exists, before its port is
     up, so stop_sandbox_browser can always stop it; returns its sandbox pid."""
-    from tools.bot_desktop import sandbox_host
-    from tools.environments import streams
-    exe = sandbox_host.chromium_executable(env)
-    if not exe:
-        raise RuntimeError("the sandbox image has no Chromium to run the browser")
-    child_env = {**published, "TMPDIR": streams.sandbox_temp_dir(env)}
-    pid, start = _start_chromium(env, user, exe, udd, child_env)
-    with _launched_lock:
-        _launched[key] = (env, pid, start, udd)
-    return pid
+    # WP-01: tools.bot_desktop was removed; sandbox operations no longer supported
+    raise RuntimeError("the sandbox image has no Chromium to run the browser")
 
 
 def create_sandbox_session(cache_key: str) -> dict[str, Any]:
     """Session on the sandbox Chromium (attach to the running one, else launch it)."""
-    from tools.bot_desktop import sandbox_host
-    from tools.browser_session import _session_record
-    from tools.environments import streams
-    env, published = _sandbox()
-    user = sandbox_host._user_for(env)
-    udd = sandbox_host.browser_profile_dir(env)
+    # WP-01: tools.bot_desktop was removed; sandbox operations no longer supported
+    raise RuntimeError("the terminal backend's sandbox is not running, so there is nowhere to run the browser")
     key = _shared_key(env, udd)
     with _key_lock(key):
         found = _live_devtools(env, user, udd)
@@ -205,11 +186,8 @@ def sandbox_browser_alive(session_info: dict[str, Any]) -> bool:
     the sandbox answers that it died, was relaunched (new DevTools path) or the sandbox was replaced (new
     forward). Re-probed only after a connection through the forward failed or the last confirmation expired;
     a probe that cannot reach the sandbox keeps the session."""
-    from tools.bot_desktop import runtime as _bd_runtime, sandbox_host
-    from tools.environments import streams
-    env = _bd_runtime._sandbox_env(create=False)
-    if env is None:
-        return False
+    # WP-01: tools.bot_desktop was removed; always return False
+    return False
     cdp_url = session_info.get("cdp_url") or ""
     confirmed = _confirmed.get(cdp_url)
     if (confirmed and confirmed[0] == id(env) and streams.forward_failures(env, confirmed[1]) == confirmed[2]
@@ -245,13 +223,8 @@ def _stop_launched(key: str) -> None:
         launched = _launched.pop(key, None)
     if launched is None:
         return
-    from tools.bot_desktop import sandbox_host
-    from tools.environments import streams
-    env, pid, start, udd = launched
-    if start is None:
-        logger.warning("browser: leaving sandbox Chromium pid %s running: its start time could not be read at "
-                       "launch, so the pid cannot be proven to still be that browser", pid)
-        return
+    # WP-01: tools.bot_desktop was removed; skip sandbox browser stop
+    return
     argv = ["bash", "-c", _STOP_SCRIPT, "hermes-sandbox-browser-stop", str(int(pid)), start, f"--user-data-dir={udd}"]
     try:
         proc = streams.run_in(env, argv, user=sandbox_host._user_for(env), timeout=15)

@@ -24,9 +24,12 @@ BEATS = ("next", *flow.BEAT_IDS, "done")
 
 
 def _connected() -> dict:
-    from tools.connectors.display import connected_slugs
-    from tools.connectors.gateway.client import ConnectorClient
-
+    # WP-01: tools.connectors was removed; using no-op connector functions
+    def connected_slugs(client):
+        """No-op replacement for deleted tools.connectors.display.connected_slugs."""
+        return []
+    class ConnectorClient:
+        pass
     return {"connected": sorted(connected_slugs(ConnectorClient()))}
 
 
@@ -95,8 +98,10 @@ def _result(step: flow.Step, beat: str | None = None, extra: str = "") -> str:
 
 def _connector_slugs() -> set[str] | None:
     """The connectors this account can connect, as the card lists them; None when the list is unreachable."""
-    from tools.connectors.targets import hosted_names
-
+    # WP-01: tools.connectors was removed; using no-op hosted_names
+    def hosted_names():
+        """No-op replacement for deleted tools.connectors.targets.hosted_names."""
+        return None
     return hosted_names()
 
 

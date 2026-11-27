@@ -3310,7 +3310,10 @@ def _reset_read_dedup_caches(task_id: str, *, session_id: str = "") -> None:
         reset_file_dedup(task_id)
     if session_id:
         with contextlib.suppress(Exception):
-            from tools.computer_use.tool import reset_screenshot_dedup
+            # WP-01: tools.computer_use was removed; using no-op screenshot dedup
+            def reset_screenshot_dedup(session_id):
+                """No-op replacement for deleted tools.computer_use.tool.reset_screenshot_dedup."""
+                pass
             reset_screenshot_dedup(session_id)
     with contextlib.suppress(Exception):
         from tools.skills_tool import reset_skill_view_dedup

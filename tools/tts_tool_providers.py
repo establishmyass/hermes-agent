@@ -21,7 +21,10 @@ from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 
 from tools.tts_tool_delivery import _origin, _section, _wrap_pcm_as_wav, _write_wav_bytes_as
-from tools.xai_http import hermes_xai_user_agent
+# WP-01: tools.xai_http was removed; using no-op xai user agent
+def hermes_xai_user_agent():
+    """No-op replacement for deleted tools.xai_http.hermes_xai_user_agent."""
+    return "hermes"
 
 logger = logging.getLogger("tools.tts_tool")
 
@@ -285,7 +288,10 @@ def _clamped_number(raw: Any, cast, lo, hi):
 
 
 def _generate_xai_tts(text: str, output_path: str, tts_config: dict[str, Any]) -> str:
-    from tools.xai_http import resolve_xai_http_credentials
+    # WP-01: tools.xai_http was removed; using no-op xai credentials
+    def resolve_xai_http_credentials(prefer_api_key=False):
+        """No-op replacement for deleted tools.xai_http.resolve_xai_http_credentials."""
+        return {}
 
     # TTS is API-billed: a subscription OAuth bearer can authorize chat while
     # returning 403 for /v1/tts, so prefer an explicit XAI_API_KEY over OAuth.

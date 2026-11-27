@@ -438,7 +438,14 @@ def _reinject_authorized_dynamic_tools(agent, tools_list: list, name_set: set) -
     """``message_agent`` is injected by an auth gate, never registered, so a registry-derived
     rebuild drops it. Scrub any stale copy from the STAGED pair and re-add it only when the live
     gate re-authorizes, so the publisher exposes a coherent ``(tools, valid_tool_names)``."""
-    from tools.bot_mode_dm import MESSAGE_AGENT_TOOL_NAME, message_agent_authorized, message_agent_tool_schema
+    # WP-01: tools.bot_mode_dm was removed; using no-op message_agent functions
+    MESSAGE_AGENT_TOOL_NAME = "message_agent"
+    def message_agent_authorized(agent):
+        """No-op replacement for deleted tools.bot_mode_dm.message_agent_authorized."""
+        return False
+    def message_agent_tool_schema():
+        """No-op replacement for deleted tools.bot_mode_dm.message_agent_tool_schema."""
+        return {}
 
     tools_list[:] = [entry for entry in tools_list if _def_name(entry) != MESSAGE_AGENT_TOOL_NAME]
     name_set.discard(MESSAGE_AGENT_TOOL_NAME)

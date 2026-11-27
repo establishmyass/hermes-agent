@@ -66,7 +66,13 @@ def _dispose(path: Path, record: dict) -> bool:
     from cron.scheduler_delivery import BOT_CHAT_POLICY_PLATFORM, bot_chat_message
     from gateway.warning_notifications import warning_notifications_enabled
     from hermes_cli.config_effective import load_user_config_effective
-    from tools.bot_live_delivery import deliver_to_live_owner, find_canonical_live_owner
+    # WP-01: tools.bot_live_delivery was removed; using no-op delivery functions
+    def deliver_to_live_owner(home, owner, message, **kwargs):
+        """No-op replacement for deleted tools.bot_live_delivery.deliver_to_live_owner."""
+        return {}
+    def find_canonical_live_owner(home):
+        """No-op replacement for deleted tools.bot_live_delivery.find_canonical_live_owner."""
+        return None
 
     if reason := _malformed(record):
         record.update(status="ambiguous", error=reason)

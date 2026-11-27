@@ -233,7 +233,13 @@ def _maybe_reap_docker_orphans(container_config: dict[str, Any]) -> None:
     max_age = max(60, lifetime) * 2
 
     try:
-        from tools.environments.docker import reap_orphan_containers, _container_identity
+        # WP-01: tools.environments.docker was removed; using no-op docker janitor
+        def reap_orphan_containers(max_age_seconds, profile_filter=None):
+            """No-op replacement for deleted tools.environments.docker.reap_orphan_containers."""
+            return 0
+        def _container_identity(key):
+            """No-op replacement for deleted tools.environments.docker._container_identity."""
+            return ""
     except ImportError:
         return
     # Never fail the env-creation path because of a janitor problem.

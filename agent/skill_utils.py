@@ -131,7 +131,10 @@ def _detect_kanban() -> bool:
         if owned:
             return True
     try:
-        from tools.kanban_tools import _profile_has_kanban_toolset
+        # WP-01: tools.kanban_tools was removed; using no-op kanban check
+        def _profile_has_kanban_toolset():
+            """No-op replacement for deleted tools.kanban_tools._profile_has_kanban_toolset."""
+            return False
         return bool(_profile_has_kanban_toolset())
     except Exception:
         return False

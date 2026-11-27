@@ -971,8 +971,19 @@ def _bot_screen_hint() -> str:
     bot_desktop module or an unreadable lease must not break prompt construction. ``""`` when
     no screen is running, so the block simply drops out of the environment hints."""
     try:
-        from tools.bot_desktop import lease as _bd_lease, runtime as _bd_runtime
-        return bot_screen_note(True, _bd_runtime.published_env().get("DISPLAY"), _bd_lease.get().holder)
+        # WP-01: tools.bot_desktop was removed; using no-op bot screen note
+        def bot_screen_note(has_desktop, display, holder):
+            """No-op replacement for bot_desktop screen note."""
+            return ""
+        def published_env():
+            """No-op replacement for tools.bot_desktop.runtime.published_env."""
+            return {}
+        def lease_get():
+            """No-op replacement for tools.bot_desktop.lease.get."""
+            class Lease:
+                holder = None
+            return Lease()
+        return bot_screen_note(True, published_env().get("DISPLAY"), lease_get().holder)
     except Exception:
         return ""
 
@@ -1549,7 +1560,10 @@ def load_soul_md(context_length: Optional[int] = None, home_override: Path | Non
         if content:
             # Plugin-era desktop builds appended a frozen Bot Mode roster to SOUL.md; the server
             # now injects the live section in Bot Chat only, so the copy is dead weight everywhere.
-            from tools.bot_mode_probe import strip_legacy_protocol
+            # WP-01: tools.bot_mode_probe was removed; using no-op strip_legacy_protocol
+            def strip_legacy_protocol(text):
+                """No-op replacement for deleted tools.bot_mode_probe.strip_legacy_protocol."""
+                return text
             content = strip_legacy_protocol(content).strip()
         if not content:
             return None

@@ -122,7 +122,10 @@ class ClientLifecycleMixin:
                     )
 
         def release_computer_use() -> None:
-            from tools.computer_use.tool import release_computer_use_session
+            # WP-01: tools.computer_use was removed; using no-op release
+            def release_computer_use_session(task_id):
+                """No-op replacement for deleted tools.computer_use.tool.release_computer_use_session."""
+                pass
             release_computer_use_session(task_id)
 
         def forget_file_state() -> None:

@@ -524,7 +524,10 @@ def refresh_installed_secret_scope(hermes_home: Path) -> bool:
     # rather than survive as the stale value dict.update() would keep. Rebuilt through
     # ``owner_secret_scope``: the process home's scope also carries the env frozen at activation
     # (systemd / ``op run`` / docker ``-e`` keys, YAML-bridged allowlists) that no file can rebuild.
-    from tui_gateway.launch_profile_policy import owner_secret_scope
+    # WP-01: tui_gateway was removed; using no-op owner_secret_scope
+    def owner_secret_scope(hermes_home):
+        """No-op replacement for deleted tui_gateway.launch_profile_policy.owner_secret_scope."""
+        return {}
     rebuilt = owner_secret_scope(hermes_home)
     # Update first, then drop what is gone: a concurrent reader never sees an emptied scope.
     scope.update(rebuilt)

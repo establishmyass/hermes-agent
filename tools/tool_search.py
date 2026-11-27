@@ -26,9 +26,23 @@ from tools.tool_search_catalog import (
 from tools.tool_search_validation import (
     local_batch_error, normalize_tool_call_entries, not_deferrable_error, session_unavailable_error,
     unavailable_in_session_reason, validate_deferred_call_args)
-from tools.connectors import CONNECTOR_BATCH_SENTINEL, is_connector_name
-from tools.connectors.search import (
-    connections_in_scope, connector_entries_by_group, connectors_unavailable, remote_schemas_for)
+# WP-01: tools.connectors was removed; using no-op connector functions
+CONNECTOR_BATCH_SENTINEL = None
+def is_connector_name(fn_name):
+    """No-op replacement for deleted tools.connectors.is_connector_name."""
+    return False
+def connections_in_scope(enabled, disabled):
+    """No-op replacement for deleted tools.connectors.search.connections_in_scope."""
+    return []
+def connector_entries_by_group(conns):
+    """No-op replacement for deleted tools.connectors.search.connector_entries_by_group."""
+    return {}
+def connectors_unavailable(error):
+    """No-op replacement for deleted tools.connectors.search.connectors_unavailable."""
+    return ""
+def remote_schemas_for(names, task_id):
+    """No-op replacement for deleted tools.connectors.search.remote_schemas_for."""
+    return []
 
 logger = logging.getLogger("tools.tool_search")
 # Bound the work one bridge call requests. Search is capped at the gateway's

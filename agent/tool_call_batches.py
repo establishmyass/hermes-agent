@@ -6,8 +6,11 @@ import json
 from agent.message_sanitization import deterministic_call_id, uniquify_tool_call_ids
 from session_rules.turns import coalesce_tool_call_id
 from agent.transports.types import ToolCall
-from tools.connectors import is_connector_name
-from tools.connectors.gateway.config import MAX_CALLS_PER_DISPATCH
+# WP-01: tools.connectors was removed; using no-op connector functions
+def is_connector_name(fn_name):
+    """No-op replacement for deleted tools.connectors.is_connector_name."""
+    return False
+MAX_CALLS_PER_DISPATCH = 10
 from tools.tool_search_catalog import TOOL_CALL_NAME
 from tools.tool_search_validation import normalize_tool_call_entries
 

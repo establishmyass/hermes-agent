@@ -120,7 +120,10 @@ def _owner_secret_mapping(home: Path) -> dict[str, str]:
         if key not in env_loader._APPLIED_HOMES:
             _hydrate_retry_after[key] = time.monotonic() + _HYDRATE_RETRY_INTERVAL_SEC
     if _is_process_home(home):
-        from tui_gateway.launch_profile_policy import launch_secret_scope
+        # WP-01: tui_gateway was removed; using no-op launch_secret_scope
+        def launch_secret_scope(home):
+            """No-op replacement for deleted tui_gateway.launch_profile_policy.launch_secret_scope."""
+            return {}
         return launch_secret_scope(home)
     return build_profile_secret_scope(home)
 

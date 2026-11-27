@@ -73,8 +73,6 @@ dependencies = [
   # Responses API resource is exercised from a non-main thread, which is the
   # codex_responses dispatch in agent/chat_completion_helpers.py:_call.
   "pydantic==2.14.1; python_version >= '3.14'",
-  # Interactive CLI (prompt_toolkit is used directly by cli.py)
-  "prompt_toolkit==3.0.53; python_version >= '3.14'",
   # Cron scheduler (built-in feature — scheduled cron/interval jobs use croniter).
   "croniter==6.2.4; python_version >= '3.14'",
   # Snowball stemming for tool_search's BM25 (tools/tool_search.py) —
@@ -155,10 +153,6 @@ dependencies = [
   # by fastapi itself, so the dashboard's multipart upload endpoint would 500
   # without an explicit dependency here (and in the `web` extra below).
   "python-multipart>=0.0.9,<1; python_version >= '3.14'",
-  "ptyprocess>=0.7.0,<1; sys_platform != 'win32' and python_version >= '3.14'",
-  # Python 3.14 requires pywinpty 3.x. Version 3.0.5 includes the native
-  # binaries missing from 3.0.4 wheels on both Windows architectures.
-  "pywinpty>=3.0.5,<4; sys_platform == 'win32' and python_version >= '3.14'",
   # Desktop SSH's Windows remote runtime (hermes_cli/windows_ssh_runtime.py)
   # imports win32security/win32file/etc. directly — declare pywin32 rather than
   # relying on the concurrent-log-handler → portalocker transitive chain.

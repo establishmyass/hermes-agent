@@ -31,7 +31,9 @@ def exec_prefix(env: BaseEnvironment, *, user: Optional[str] = None, interactive
     ``user`` selects the sandbox-side account (docker only; ssh runs as the configured login).
     ``interactive`` keeps stdin open (``docker exec -i``); ssh always does.
     """
-    from tools.environments.docker import DockerEnvironment
+    # WP-01: tools.environments.docker was removed; using no-op DockerEnvironment
+    class DockerEnvironment:
+        pass
     from tools.environments.ssh import SSHEnvironment
 
     if isinstance(env, DockerEnvironment):

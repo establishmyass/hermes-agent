@@ -72,7 +72,10 @@ def build_browser_env() -> dict:
     (Chrome's SingletonSocket overflows the AF_UNIX path cap under a deep scratch dir)."""
     from agent.proxy_bypass import add_loopback_no_proxy
     from hermes_constants import socket_safe_tmpdir
-    from tools.bot_desktop.runtime import desktop_env
+    # WP-01: tools.bot_desktop was removed; using no-op desktop_env
+    def desktop_env(env):
+        """No-op replacement for deleted tools.bot_desktop.runtime.desktop_env."""
+        return env
     from tools.environments.local import served_profile_child_env
     env = add_loopback_no_proxy(desktop_env(served_profile_child_env(inherit_credentials=False)))
     env["TMPDIR"] = socket_safe_tmpdir()
@@ -87,8 +90,16 @@ def shares_bot_desktop_browser(session_info: dict[str, Any]) -> bool:
     human lease with the screen already gone still fences (computer_use does the same)."""
     if not (session_info.get("features") or {}).get("local"):
         return False
-    from tools.bot_desktop import lease as _bd_lease, runtime as _bd_runtime
-    return bool(_bd_runtime.published_env().get("DISPLAY")) or _bd_lease.human_holds()
+    # WP-01: tools.bot_desktop was removed; using no-op desktop functions
+    class PublishedEnv:
+        @staticmethod
+        def get(key):
+            return None
+    class BdLease:
+        @staticmethod
+        def human_holds():
+            return False
+    return bool(PublishedEnv().get("DISPLAY")) or BdLease().human_holds()
 
 
 def human_holds_shared_browser(session_info: dict[str, Any]) -> bool:
@@ -96,8 +107,12 @@ def human_holds_shared_browser(session_info: dict[str, Any]) -> bool:
     janitor treats that as activity (reaping it mid-login kills the human's session, #110064)."""
     if not shares_bot_desktop_browser(session_info):
         return False
-    from tools.bot_desktop import lease as _bd_lease
-    return _bd_lease.human_holds()
+    # WP-01: tools.bot_desktop was removed; using no-op lease functions
+    class BdLease:
+        @staticmethod
+        def human_holds():
+            return False
+    return BdLease().human_holds()
 
 
 def run_fenced(session_info: dict[str, Any], fn: Callable[[], dict[str, Any]]) -> dict[str, Any]:
@@ -108,13 +123,26 @@ def run_fenced(session_info: dict[str, Any], fn: Callable[[], dict[str, Any]]) -
     """
     if not shares_bot_desktop_browser(session_info):
         return fn()
-    from tools.bot_desktop import lease as _bd_lease
+    # WP-01: tools.bot_desktop was removed; using no-op lease functions
+    class BdLease:
+        @staticmethod
+        def assert_agent_may_act():
+            class Admitted:
+                epoch = 0
+            return Admitted()
+        @staticmethod
+        def get():
+            class Lease:
+                epoch = 0
+            return Lease()
+        class HumanHasControl(Exception):
+            pass
     try:
-        admitted = _bd_lease.assert_agent_may_act()
-    except _bd_lease.HumanHasControl as e:
+        admitted = BdLease.assert_agent_may_act()
+    except BdLease.HumanHasControl as e:
         return {"success": False, "error": str(e), "code": "human_has_control"}
     result = fn()
-    if _bd_lease.get().epoch != admitted.epoch:
+    if BdLease.get().epoch != admitted.epoch:
         return {"success": False, "code": "human_has_control",
                 "error": "A human took over the bot's screen while this browser command ran; its result was "
                          "discarded. Tell the user what you need; retry once they hand back."}
@@ -126,7 +154,10 @@ def ensure_screen_for_headed_chromium() -> None:
     profile gets its screen first. Headless browsing and Lightpanda never bring one up."""
     from tools.browser_session_cloud import is_headed_mode
     if is_headed_mode():
-        from tools.bot_desktop.runtime import ensure_started_for_tool
+        # WP-01: tools.bot_desktop was removed; using no-op ensure_started_for_tool
+        def ensure_started_for_tool():
+            """No-op replacement for deleted tools.bot_desktop.runtime.ensure_started_for_tool."""
+            pass
         ensure_started_for_tool()
 
 
@@ -171,13 +202,27 @@ def _bot_desktop_target() -> Optional[tuple[str, dict[str, Any]]]:
     """``(launcher key, launch kwargs)`` for the shared Bot Desktop profile while its host screen is up: the
     agent's Chromium and the dock's Browser icon are THE SAME browser (binary + user-data-dir), and a dock
     instance a human already started is attached, never relaunched."""
-    from tools.bot_desktop import runtime as _bd_runtime
-    if not _bd_runtime.published_env().get("DISPLAY"):
+    # WP-01: tools.bot_desktop was removed; using no-op desktop functions
+    class PublishedEnv:
+        @staticmethod
+        def get(key):
+            return None
+    if not PublishedEnv().get("DISPLAY"):
         return None
-    from tools.bot_desktop import browser as _bd_browser
-    udd = str(_bd_browser.profile_dir())
-    return f"profile:{udd}", {"executable": _bd_browser.executable(), "user_data_dir": udd, "ephemeral": False,
-                              "extra_args": _bd_browser.SHARED_PROFILE_ARGS}
+    class BdBrowser:
+        @staticmethod
+        def profile_dir():
+            return None
+        @staticmethod
+        def executable():
+            return None
+        SHARED_PROFILE_ARGS = []
+
+    udd = str(BdBrowser.profile_dir())
+    if udd == "None":
+        return None
+    return f"profile:{udd}", {"executable": BdBrowser.executable(), "user_data_dir": udd, "ephemeral": False,
+                              "extra_args": BdBrowser.SHARED_PROFILE_ARGS}
 
 
 def _launch_target(cache_key: str) -> tuple[str, dict[str, Any], bool]:
@@ -194,7 +239,15 @@ def _launch_target(cache_key: str) -> tuple[str, dict[str, Any], bool]:
 
 
 def _create_chromium_session(cache_key: str) -> dict[str, Any]:
-    from tools.bot_desktop import placement, runtime
+    # WP-01: tools.bot_desktop was removed; using no-op placement/runtime
+    class PlacementModule:
+        TERMINAL = "terminal"
+    class RuntimeModule:
+        @staticmethod
+        def tool_placement():
+            return "local"  # No-op: always return "local"
+    placement = PlacementModule()
+    runtime = RuntimeModule()
     try:
         # Policy first: a refused placement raises, a terminal placement starts its sandbox screen; neither
         # ever falls back to a host browser.

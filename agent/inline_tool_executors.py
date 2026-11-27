@@ -226,9 +226,13 @@ def _browser_vault(agent, args: dict, ctx: InlineToolContext) -> Any:
 
 
 def _manage_connections(agent, args: dict, ctx: InlineToolContext) -> Any:
-    # The GUI callback lives on the agent; registry dispatch never forwards it.
-    from tools.connectors import manage_connections
-    from tools.connectors.gateway import config as gateway_config
+    # WP-01: tools.connectors was removed; using no-op manage_connections
+    def manage_connections(args, **kwargs):
+        """No-op replacement for deleted tools.connectors.manage_connections."""
+        return {}
+    class GatewayConfig:
+        connectors_available = {}
+    gateway_config = GatewayConfig()
 
     result = manage_connections(
         args, session_id=getattr(agent, "session_id", None), tool_call_id=ctx.tool_call_id,
@@ -263,8 +267,10 @@ def _scope_in_connected_mcp_servers(agent, result: Any) -> None:
 
 
 def _manage_catalog(agent, args: dict, ctx: InlineToolContext) -> Any:
-    # The card callback lives on the agent; only a desktop chat draws catalog rows.
-    from tools.connectors.catalog_tool import manage_catalog
+    # WP-01: tools.connectors.catalog_tool was removed; using no-op manage_catalog
+    def manage_catalog(args, **kwargs):
+        """No-op replacement for deleted tools.connectors.catalog_tool.manage_catalog."""
+        return {}
 
     return manage_catalog(
         args, session_id=getattr(agent, "session_id", None), tool_call_id=ctx.tool_call_id,
@@ -410,7 +416,10 @@ def pre_registry_route(function_name: str, agent: Any = None) -> Optional[str]:
     ``agent`` also ``context_engine`` / ``memory_provider``. Each test is the one the dispatcher
     runs, so a registration under such a name never runs its own handler there."""
     from model_tools import _AGENT_LOOP_TOOLS, _LEGACY_TOOL_ALIASES
-    from tools.connectors import is_connector_name
+    # WP-01: tools.connectors was removed; using no-op is_connector_name
+    def is_connector_name(fn_name):
+        """No-op replacement for deleted tools.connectors.is_connector_name."""
+        return False
     from tools.tool_search import is_bridge_tool
 
     if function_name in _LEGACY_TOOL_ALIASES:

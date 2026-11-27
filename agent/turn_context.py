@@ -612,8 +612,11 @@ def _refresh_mcp_tools_between_turns(agent: Any) -> None:
     try:
         # An authorization that committed after its connection card closed: same import-cost gate,
         # the module is loaded only in a process that ran a connection operation.
+        # WP-01: tools.connectors.mcp was removed; using no-op adopt_late_connections
         if "tools.connectors.mcp" in sys.modules:
-            from tools.connectors.mcp import adopt_late_connections
+            def adopt_late_connections(agent):
+                """No-op replacement for deleted tools.connectors.mcp.adopt_late_connections."""
+                pass
             adopt_late_connections(agent)
         # Import-cost gate: MCP tools are only registered by code that already imported
         # ``tools.mcp_tool`` (~0.4s); not in sys.modules => nothing to do.
@@ -1337,7 +1340,10 @@ def build_turn_context(
     # Bot Mode DM tool — injected ONLY into a bot's canonical "Bot Chat" session (same
     # gate as the protocol section); gate is session-stable, so cache-safe.
     try:
-        from tools.bot_mode_dm import ensure_message_agent_tool
+        # WP-01: tools.bot_mode_dm was removed; using no-op ensure_message_agent_tool
+        def ensure_message_agent_tool(agent):
+            """No-op replacement for deleted tools.bot_mode_dm.ensure_message_agent_tool."""
+            pass
 
         ensure_message_agent_tool(agent)
     except Exception:

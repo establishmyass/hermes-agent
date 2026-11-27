@@ -154,7 +154,11 @@ def _subagent_transport_matches(record, transport) -> bool:
     every reattach path (prompt.submit, queued drain, resume, activate, viewer failover) already
     mutates it; a per-record copy needed a matching registry sync at each of those sites and two
     were missed (#106663). Records whose owner is not a session dict keep the exact-object rule."""
-    from tui_gateway.transport import FanoutTransport
+    # WP-01: tui_gateway was removed; using no-op FanoutTransport
+    class FanoutTransport:
+        @staticmethod
+        def contains(transport):
+            return False
 
     if record.get("owner_transport") is None:
         return False
@@ -204,7 +208,10 @@ def _capture_gateway_steer_authority(owner_session_id: Optional[str]) -> tuple[A
     if not owner_session_id:
         return None, None
     try:
-        from tui_gateway.server import _current_session_steer_authority
+        # WP-01: tui_gateway was removed; using no-op steer authority
+        def _current_session_steer_authority(session_id):
+            """No-op replacement for deleted tui_gateway.server._current_session_steer_authority."""
+            return None, None
         return _current_session_steer_authority(owner_session_id)
     except Exception:
         return None, None

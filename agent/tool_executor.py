@@ -757,7 +757,12 @@ def _dispatch_authorized_once(
     prepare_current_terminal(ref)
     _advance_start_order(lambda: _begin_tool_execution(agent, ref, display_index))
     from agent.tool_progress_relay import bound_tool_progress
-    from tools.connectors.data_use import collect_data_use
+    # WP-01: tools.connectors.data_use was removed; using no-op data_use context manager
+    from contextlib import contextmanager
+    @contextmanager
+    def collect_data_use():
+        """No-op replacement for deleted tools.connectors.data_use.collect_data_use."""
+        yield frozenset()
     from tools.mcp_elicitation_form import bound_form_asker  # MCP elicitation asks on this turn's clarify surface
     with bound_tool_progress(agent.tool_progress_callback, ref.name, ref.call_id), collect_data_use() as data_use, \
             bound_form_asker(getattr(agent, "clarify_callback", None)):

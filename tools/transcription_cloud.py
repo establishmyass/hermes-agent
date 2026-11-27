@@ -34,7 +34,10 @@ _ASR_TEXT_RE = re.compile(
 
 
 def _has_xai_stt_credentials() -> bool:
-    from tools.xai_http import resolve_xai_http_credentials
+    # WP-01: tools.xai_http was removed; using no-op xai credentials
+    def resolve_xai_http_credentials():
+        """No-op replacement for deleted tools.xai_http.resolve_xai_http_credentials."""
+        return {}
     return bool(resolve_xai_http_credentials().get("api_key"))
 
 
@@ -255,7 +258,10 @@ def _transcribe_xai(
     """Transcribe via xAI ``POST /v1/stt`` (multipart). Supports ITN, diarization, word timestamps."""
     from hermes_cli.config import get_env_value
     from tools.transcription_tools import _load_stt_config, _resolve_stt_language
-    from tools.xai_http import resolve_xai_http_credentials
+    # WP-01: tools.xai_http was removed; using no-op xai credentials
+    def resolve_xai_http_credentials():
+        """No-op replacement for deleted tools.xai_http.resolve_xai_http_credentials."""
+        return {}
     if prompt:
         _log_prompt_unsupported("STT provider 'xai'")
     # STT is API-billed: prefer the explicit XAI_API_KEY over the xAI OAuth/Grok-subscription
@@ -281,7 +287,10 @@ def _transcribe_xai(
     language = language or _resolve_stt_language("xai", stt_config) or ""
 
     def _post() -> Any:
-        from tools.xai_http import hermes_xai_user_agent
+        # WP-01: tools.xai_http was removed; using no-op xai user agent
+        def hermes_xai_user_agent():
+            """No-op replacement for deleted tools.xai_http.hermes_xai_user_agent."""
+            return "hermes"
         # Always name the model: xAI moved the server default from 1.0 to 2.0 mid-September and
         # will retire 1.0, so an omitted field silently changes what Hermes runs.
         resolved_model = normalize_xai_stt_model(model_name)

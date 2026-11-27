@@ -719,11 +719,14 @@ def _bot_chat_prompt_stale(agent, stored_prompt: str | None) -> bool:
     if not stored_prompt:
         return False
     try:
-        from tools.bot_mode_probe import (
-            BOT_CHAT_TITLE,
-            stored_bot_chat_prompt_needs_upgrade,
-            stored_prompt_capability_stale,
-        )
+        # WP-01: tools.bot_mode_probe was removed; using no-op bot mode functions
+        BOT_CHAT_TITLE = "chat"
+        def stored_bot_chat_prompt_needs_upgrade(sp):
+            """No-op replacement for deleted tools.bot_mode_probe.stored_bot_chat_prompt_needs_upgrade."""
+            return False
+        def stored_prompt_capability_stale(sp, home):
+            """No-op replacement for deleted tools.bot_mode_probe.stored_prompt_capability_stale."""
+            return False
         home = None
         try:
             from agent.system_prompt import _agent_home
@@ -810,7 +813,13 @@ def _refresh_bot_chat_tools(agent) -> None:
             refresh_agent_mcp_tools(agent, enabled_override=list(policy.toolsets),
                                     quiet_mode=True, content_aware=True)
             return
-        from tui_gateway.server import _load_disabled_toolsets, _load_enabled_toolsets
+        # WP-01: tui_gateway was removed; using no-op toolset loaders
+        def _load_disabled_toolsets():
+            """No-op replacement for deleted tui_gateway.server._load_disabled_toolsets."""
+            return []
+        def _load_enabled_toolsets(platform):
+            """No-op replacement for deleted tui_gateway.server._load_enabled_toolsets."""
+            return []
         refresh_agent_mcp_tools(
             agent, enabled_override=_load_enabled_toolsets(platform),
             disabled_override=_load_disabled_toolsets(), quiet_mode=True, content_aware=True)

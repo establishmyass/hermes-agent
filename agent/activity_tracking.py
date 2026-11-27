@@ -72,11 +72,14 @@ class ActivityTrackingMixin:
             # itself at the final mutation edge.
             self._turn_liveness_abort_claim = None
         if os.environ.get("HERMES_KANBAN_TASK"):
-            # Never let the bridge break the loop; this guard covers import-time failures.
+            # WP-01: tools.kanban_tools was removed; using no-op kanban functions
             with suppress(Exception):
-                from tools.kanban_tools import (
-                    heartbeat_current_worker_from_env, inject_new_comments_from_env
-                )
+                def heartbeat_current_worker_from_env():
+                    """No-op replacement for deleted tools.kanban_tools.heartbeat_current_worker_from_env."""
+                    pass
+                def inject_new_comments_from_env(agent):
+                    """No-op replacement for deleted tools.kanban_tools.inject_new_comments_from_env."""
+                    pass
                 heartbeat_current_worker_from_env()
                 # Fold new operator notes into the running turn (OUT-OF-BAND steer).
                 inject_new_comments_from_env(self)

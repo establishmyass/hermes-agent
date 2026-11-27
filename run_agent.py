@@ -105,7 +105,16 @@ from model_tools import get_toolset_for_tool
 from tools.terminal_tool_lifecycle import cleanup_vm, get_active_env
 from tools.interrupt import set_interrupt as _set_interrupt
 from tools.browser_session_lifecycle import cleanup_browser
-from tools.connectors.turn import agent_connection_surface, scoped_connection_surface
+# WP-01: tools.connectors.turn was removed; using no-op context manager instead
+from contextlib import contextmanager
+
+@contextmanager
+def _noop_context_manager(*args, **kwargs):
+    """No-op context manager for deleted tools.connectors functionality."""
+    yield
+
+agent_connection_surface = lambda agent: None
+scoped_connection_surface = _noop_context_manager
 
 from agent.memory_provider import is_trivial_prompt
 from agent.client_lifecycle import ClientLifecycleMixin

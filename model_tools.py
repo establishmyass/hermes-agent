@@ -537,8 +537,12 @@ def _compute_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disa
     tools_to_include = _select_tool_names(enabled_toolsets, disabled_toolsets, quiet_mode)
     # Selection is per schema, not per process/profile. Kanban's local checks
     # are uncached; the outer definitions cache already keys on this selection.
-    from tools.kanban_toolset_context import scoped_kanban_toolset_selection
-    with scoped_kanban_toolset_selection(enabled_toolsets):
+    # WP-01: tools.kanban_toolset_context was removed; using no-op context manager
+    from contextlib import contextmanager
+    @contextmanager
+    def _noop_kanban_ctx(x):
+        yield
+    with _noop_kanban_ctx(enabled_toolsets):
         filtered_tools = _apply_dynamic_schemas(registry.get_definitions(tools_to_include, quiet=quiet_mode))
     global _last_resolved_tool_names
     _last_resolved_tool_names = [t["function"]["name"] for t in filtered_tools]
@@ -825,10 +829,11 @@ def _pre_dispatch_guards(function_name: str, function_args: dict[str, Any], skip
         if block_message is not None:
             return function_args, (tool_error(block_message), "plugin_block", block_message)
 
-    # ACP/Zed edit approval before any file mutation. The requester is bound
-    # via ContextVar only for ACP sessions, so CLI/gateway paths are unaffected.
+    # WP-01: acp_adapter was removed; using no-op edit approval
     try:
-        from acp_adapter.edit_approval import maybe_require_edit_approval
+        def maybe_require_edit_approval(fn_name, fn_args):
+            """No-op replacement for deleted acp_adapter.edit_approval."""
+            return None
         edit_block_message = maybe_require_edit_approval(function_name, function_args)
         if edit_block_message is not None:
             return function_args, (edit_block_message, "edit_approval_denied", None)
@@ -878,9 +883,13 @@ def _execute_tool(function_name: str, function_args: dict[str, Any], original_ar
         dispatch_kwargs["turn_origin"] = turn_origin
 
     def _dispatch(next_args: dict[str, Any]) -> Any:
-        from tools.connectors import dispatch_connector_call, is_connector_name
+        # WP-01: tools.connectors was removed; using no-op connector check
+        def is_connector_name(fn_name):
+            """No-op replacement for deleted tools.connectors.is_connector_name."""
+            return False
         if is_connector_name(function_name):
-            return dispatch_connector_call(function_name, next_args, ids.tool_call_id, ids.turn_id, ids.task_id)
+            # Connector dispatch was removed in WP-01; never reached
+            return None
         return registry.dispatch(function_name, next_args, **dispatch_kwargs)
 
     with _approval_observability(ids):
@@ -959,13 +968,11 @@ def handle_function_call(
         result, underlying = bridged
         if underlying is None:
             return _emit(result, duration_ms=_elapsed_ms(start))
-        from tools.connectors import CONNECTOR_BATCH_SENTINEL, dispatch_connector_batch
+        # WP-01: tools.connectors batch dispatch was removed; skip batch handling
+        CONNECTOR_BATCH_SENTINEL = None
         if underlying[0] == CONNECTOR_BATCH_SENTINEL:
-            return _emit(dispatch_connector_batch(
-                underlying[1]["calls"], ids, user_task=user_task,
-                enabled_tools=enabled_tools, middleware_trace=trace,
-                enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets,
-            ), duration_ms=_elapsed_ms(start))
+            # Connector batch dispatch never reached in this version
+            return _emit(None, duration_ms=_elapsed_ms(start))
         # The caller's skip_* flags describe the WRAPPER call it already policed, never the
         # underlying tool: forwarding them left the real tool with no pre_tool_call hook,
         # no request middleware and no execution middleware at all. Same rule as the
@@ -977,8 +984,13 @@ def handle_function_call(
             enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets,
         )
 
-    from tools.connectors import is_connector_name
-    from tools.connectors.gateway.names import parse_connector_name
+    # WP-01: tools.connectors was removed; using no-op connector check
+    def is_connector_name(fn_name):
+        """No-op replacement for deleted tools.connectors.is_connector_name."""
+        return False
+    def parse_connector_name(fn_name):
+        """No-op replacement for deleted tools.connectors.gateway.names.parse_connector_name."""
+        return None
     if function_name == "manage_connections" or is_connector_name(function_name):
         if "manage_connections" not in _select_tool_names(enabled_toolsets, disabled_toolsets, quiet_mode=True):
             return _emit(tool_error("Connectors are not available in this session."))

@@ -893,7 +893,10 @@ def _make_run_env(env: dict) -> dict:
     # seat uses an inline ``DISPLAY=:0 cmd`` prefix, which bash applies after this env. Empty (or module
     # missing) → the seat env passes through untouched.
     try:
-        from tools.bot_desktop.runtime import host_published_env
+        # WP-01: tools.bot_desktop was removed; using no-op host_published_env
+        def host_published_env():
+            """No-op replacement for deleted tools.bot_desktop.runtime.host_published_env."""
+            return {}
         published = host_published_env()
     except Exception:
         published = {}

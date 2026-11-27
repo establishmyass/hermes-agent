@@ -4,7 +4,10 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
-from tools.connectors.gateway.names import parse_connector_name
+# WP-01: tools.connectors was removed; using no-op parse_connector_name
+def parse_connector_name(fn_name):
+    """No-op replacement for deleted tools.connectors.gateway.names.parse_connector_name."""
+    return None
 from tools.mcp_tool_schema import MCP_TOOL_NAME_PREFIX
 
 logger = logging.getLogger("tools.tool_labels")

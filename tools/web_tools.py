@@ -203,7 +203,10 @@ def _ddgs_package_importable() -> bool:
 def _xai_available() -> bool:
     # Cheap probe only (env var OR auth.json OAuth): resolve_xai_http_credentials() may hit the network.
     try:
-        from tools.xai_http import has_xai_credentials
+        # WP-01: tools.xai_http was removed; using no-op xai credentials check
+        def has_xai_credentials():
+            """No-op replacement for deleted tools.xai_http.has_xai_credentials."""
+            return False
         return has_xai_credentials()
     except Exception:
         return False
