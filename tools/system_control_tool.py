@@ -54,6 +54,8 @@ def vps_control(args: dict) -> str:
     caller = _caller.get()
     if caller is None:
         return tool_error("System control requires an authenticated workspace.", success=False)
+    if not isinstance(args, dict) or args.keys() - {"method", "params"}:
+        return tool_error("Unexpected system control arguments.", success=False)
     method, params = args.get("method"), args.get("params", {})
     if not isinstance(method, str) or not method.strip() or not isinstance(params, dict):
         return tool_error("Expected a method name and an object of parameters.", success=False)

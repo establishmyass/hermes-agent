@@ -360,7 +360,7 @@ def cell_read_fields(content: str, programmatic: bool) -> dict[str, str]:
     return {"text": _GUTTER.sub("", content or "")} if programmatic else {}
 
 
-def _dir_entry(entry: os.DirEntry) -> dict | None:
+def _dir_entry(entry: os.DirEntry, dir_fd: int | None = None) -> dict | None:
     try:
         st = entry.stat(follow_symlinks=False)
     except FileNotFoundError:  # removed between scandir and stat
@@ -371,7 +371,7 @@ def _dir_entry(entry: os.DirEntry) -> dict | None:
     item = {"name": entry.name, "type": kind, "size": st.st_size,
             "mtime": time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime))}
     if kind == "link":
-        item["target"] = os.readlink(entry.path)
+        item["target"] = os.readlink(entry.path, dir_fd=dir_fd)
     return item
 
 
@@ -385,12 +385,12 @@ def _dir_row(item: dict) -> str:
     return f"{size:>10}  {item['mtime']}  {display}"
 
 
-def directory_listing(path: str, *, structured: bool, max_chars: int | None = None) -> dict:
+def directory_listing(path: str, *, structured: bool, max_chars: int | None = None, dir_fd: int | None = None) -> dict:
     """``ls -la`` for one directory: dirs first, then by name, capped at ``DIR_LISTING_MAX_ENTRIES``
     and, when given, at ``max_chars`` in whole rows (the model's read budget).
     ``structured`` (a cell's read) adds the same shown entries as a list of dicts."""
-    with os.scandir(path) as it:
-        items = [e for e in map(_dir_entry, it) if e is not None]
+    with os.scandir(path if dir_fd is None else dir_fd) as it:
+        items = [item for e in it if (item := _dir_entry(e, dir_fd)) is not None]
     items.sort(key=lambda e: (e["type"] != "dir", e["name"]))
     shown = items[:DIR_LISTING_MAX_ENTRIES]
     dirs = sum(1 for e in items if e["type"] == "dir")

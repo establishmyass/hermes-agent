@@ -19,6 +19,9 @@ from typing import Any, Dict, Optional
 
 from hermes_cli._subprocess_compat import windows_hide_flags
 from utils import is_truthy_value
+from tools.audio_container import sniff_container
+from tools.file_operations_native import open_read_fd
+from tools.file_tools_paths import workspace_root
 from tools.transcription_common import (
     COMMON_LOCAL_BIN_DIRS, LOCAL_NATIVE_AUDIO_FORMATS, MAX_FILE_SIZE, SUPPORTED_FORMATS,
     _config_number, _error_result, _lazy_ensure_quietly, _process_error_detail)
@@ -101,7 +104,19 @@ def _validate_audio_source_file(file_path: str, *, enforce_size_limit: bool = Tr
         return _error_result(f"Audio file not found: {file_path}")
     if not audio_path.is_file():
         return _error_result(f"Path is not a file: {file_path}")
-    return _validate_audio_file_size(audio_path, enforce_size_limit=enforce_size_limit)
+    error = _validate_audio_file_size(audio_path, enforce_size_limit=enforce_size_limit)
+    if error:
+        return error
+    try:
+        with open(audio_path, "rb", opener=open_read_fd) as stream:
+            header = stream.read(16)
+    except OSError:
+        return _error_result("Could not read the audio file.")
+    if audio_path.suffix.lower() == ".silk":
+        valid = header.startswith((b"#!SILK_V3", b"\x02#!SILK_V3"))
+    else:
+        valid = sniff_container(header)
+    return None if valid else _error_result("Invalid audio file header.")
 
 
 def _validate_audio_file(file_path: str, *, enforce_size_limit: bool = True) -> Optional[dict[str, Any]]:
@@ -126,7 +141,7 @@ def _prepare_audio_for_transcription(file_path: str) -> tuple[Optional[str], Opt
             return None, None, _error_result(
                 "Unsupported format: .silk. Install the optional 'pilk' dependency to enable WeChat voice transcription."
             )
-    temp_dir = tempfile.mkdtemp(prefix="hermes-silk-")
+    temp_dir = tempfile.mkdtemp(prefix="hermes-silk-", dir=workspace_root.get())
     converted_path = os.path.join(temp_dir, f"{audio_path.stem}.wav")
     try:
         import pilk

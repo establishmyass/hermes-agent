@@ -12,10 +12,6 @@ from pathlib import Path
 from typing import Callable
 
 from hermes_cli._startup_fast import project_root_str
-from tools.approval_detection import (
-    _bash_exec_payload, _deobfuscate_shell_word_for_detection, _iter_shell_command_starts,
-    _is_shell_comment_start, _read_shell_word)
-from tools.approval_parser_budget import _scan_shell
 
 # bisect drives repeated checkouts of the running root — the exact skew hazard guarded here.
 _WORKTREE_MUTATIONS = frozenset({
@@ -97,6 +93,7 @@ def _shell_words_at(command: str, start: int) -> list[str]:
     """Deobfuscated words of the simple command at ``start`` (stops at a newline, a redirection
     or a trailing ``# comment``; max 64). The fd prefix of ``2>/dev/null`` / ``2>&1`` belongs to
     the redirection, not to the command's operands."""
+    from tools.approval_detection import _deobfuscate_shell_word_for_detection, _is_shell_comment_start, _read_shell_word
     words: list[str] = []
     cursor = start
     for _ in range(64):
@@ -200,6 +197,7 @@ def _shell_script_arg(args: list[str]) -> str | None:
     """Script string owned by a shell's ``-c``, if present. ``_bash_exec_payload`` parses bash's
     real option grammar (``-o pipefail -c '<script>'``); when it finds no ``-c``, fall back to a
     permissive scan: zsh/dash/ksh letters (``zsh -yc``) would otherwise fail this guard open."""
+    from tools.approval_detection import _bash_exec_payload
     has_c, payload = _bash_exec_payload(args)
     if has_c:
         return payload
@@ -236,6 +234,7 @@ def _pipeline_end(masked: str, opener: int) -> int:
     level: int | None = None  # nesting depth of the opener's command, once the scan reaches it
     after_pipe = False
     backtick = False
+    from tools.approval_parser_budget import _scan_shell
     for kind, index, end, quote in _scan_shell(masked, comments=True):
         if level is None and index >= opener:
             level = depth
@@ -505,6 +504,7 @@ def _find_mutation(command: str, cwd: Path, root: Path, depth: int = 0) -> str |
     """Name of the first command in ``command`` that would rewrite ``root``, else None."""
     if depth > _MAX_RECURSION:
         return None
+    from tools.approval_detection import _iter_shell_command_starts
     masked_command, heredocs = _mask_heredocs(command)
     starts = sorted(set(_iter_shell_command_starts(masked_command)))
     scopes = _scope_keys(masked_command, [*starts, *(heredoc.opener for heredoc in heredocs)])

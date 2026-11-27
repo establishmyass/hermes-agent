@@ -32,6 +32,7 @@ from tools.file_operations_common import (
 from tools.file_operations_lint import LINTERS_INPROC, LintMixin, _FAIL_CLOSED_INPROC_EXTS
 from tools.file_operations_search import SearchMixin
 from tools import file_operations_native as _native_io
+from tools.file_tools_paths import workspace_directory_fd, workspace_root
 
 logger = logging.getLogger(__name__)
 
@@ -334,6 +335,9 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         byte-exact read below: this sample is the binary-admission gate in FRONT of that read, so
         backend noise decoded into it decides whether a file is editable at all.
         """
+        if workspace_root.get() is not None:
+            with open(path, "rb", opener=_native_io.open_read_fd) as stream:
+                return stream.read(length)
         segments, read_rc, _ = self._fenced_read(
             f"head -c {length} {self._escape_shell_arg(path)} 2>/dev/null | base64")
         if segments is None or read_rc != 0:
@@ -363,7 +367,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
                 # between, and that open blocks this thread forever (no backend timeout covers it).
                 # O_NONBLOCK returns a descriptor for a FIFO instead of waiting, and fstat judges THAT
                 # descriptor, so a non-regular file is rejected rather than read.
-                fd = os.open(full, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+                fd = _native_io.open_read_fd(full)
                 try:
                     if _stat.S_ISREG(os.fstat(fd).st_mode):
                         with open(fd, "rb", closefd=False) as fh:
@@ -371,7 +375,9 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
                         return (None, too_large) if max_bytes is not None and len(data) > max_bytes else (data, None)
                 finally:
                     os.close(fd)
-            except OSError:
+            except OSError as exc:
+                if workspace_root.get() is not None:
+                    return None, ExecuteResult(stdout=str(exc), exit_code=1, cwd_error=str(exc))
                 pass  # missing/unreadable/would-block: the shell read below reports it the usual way
         # Fenced like the compound read probe, and for the same reason: a backend whose merged
         # stdout carries login-shell noise (a remote shell announcing TERM, a banner) would
@@ -530,6 +536,11 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         to that container path first, so a Windows drive path is readable
         inside Docker. Must run BEFORE shell escaping — ~ doesn't expand in quotes."""
         from tools.terminal_tool_config import translate_mounted_host_path
+        if (root := workspace_root.get()) is not None:
+            full = root / path
+            if not full.is_relative_to(root) or ".." in full.parts:
+                raise ValueError("Invalid path in the bound workspace.")
+            return str(full)
         host_root = getattr(self.env, "host_cwd", None)
         container_root = getattr(self.env, "host_cwd_mount", None) or "/workspace"
         translated = translate_mounted_host_path(path, host_root or "", container_root)
@@ -680,6 +691,12 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         is a stat (symlinks followed) so it answers without touching content. A dangling
         symlink is ``not_regular``, never ``missing``: the entry exists, and a writer
         told the path is free would follow the link and create its target."""
+        if workspace_root.get() is not None:
+            try:
+                with open(path, "rb", opener=_native_io.open_read_fd) as fh:
+                    return os.fstat(fh.fileno()).st_size, "ok"
+            except FileNotFoundError:
+                return 0, "missing"
         arg = self._escape_shell_arg(path)
         # A missing path ECHOES its sentinel: a non-zero exit with no sentinel means the shell itself did
         # not run (container still starting, removed out-of-band, transport down) — not a missing file.
@@ -766,6 +783,42 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         10 MiB. ``path`` must already be expanded."""
         if has_binary_extension(path) or file_size > self._UTF16_MAX_BYTES:
             return None
+        if workspace_root.get() is not None:
+            data, _ = self._read_exact_bytes(path, max_bytes=self._UTF16_MAX_BYTES)
+            if data is None:
+                return None
+            sample = data[:self._UTF16_SAMPLE_BYTES]
+            even, odd = sample[::2].count(0), sample[1::2].count(0)
+            if data.startswith(b"\xff\xfe") or (even == 0 and odd >= 2):
+                encoding = "utf-16-le"
+            elif data.startswith(b"\xfe\xff") or (odd == 0 and even >= 2):
+                encoding = "utf-16-be"
+            else:
+                return None
+            lines = data.decode(encoding, "replace").removeprefix("\ufeff").replace("\r\n", "\n").split("\n")
+            content, total_lines = "\n".join(lines[offset - 1:offset - 1 + limit]), len(lines)
+        else:
+            page = self._backend_utf16_page(path, offset, limit)
+            if page is None:
+                return None
+            content, total_lines, encoding = page
+        end_line = offset + limit - 1
+        truncated = total_lines > end_line
+        hint_parts = [f"Transcoded from {encoding.upper()} to UTF-8 for display. "
+                      "Text edits via patch/write_file would re-encode as UTF-8."]
+        if truncated:
+            hint_parts.append(
+                f"Use offset={end_line + 1} to continue reading "
+                f"(showing {offset}-{end_line} of {total_lines} lines)")
+        from tools.tool_output_limits import get_max_line_length
+        max_line_length = get_max_line_length()
+        truncated_lines = any(len(line) > max_line_length for line in content.split('\n'))
+        return ReadResult(
+            content=self._add_line_numbers(content, offset), total_lines=total_lines,
+            file_size=file_size, truncated=truncated, hint=" ".join(hint_parts),
+            truncated_lines=True if truncated_lines else None)
+
+    def _backend_utf16_page(self, path, offset, limit):
         snippet = (
             "import sys, json, os\n"
             f"p = {json.dumps(path)}\n"
@@ -820,26 +873,9 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         payload = stdout[marker + len("HERMES_UTF16:OK"):].strip()
         try:
             data = json.loads(payload.split("\n", 1)[0] if "\n" in payload else payload)
-            content = data["content"]
-            total_lines = int(data["total_lines"])
-            encoding = str(data.get("encoding", "utf-16"))
+            return data["content"], int(data["total_lines"]), str(data.get("encoding", "utf-16"))
         except (ValueError, KeyError, TypeError):
             return None
-        end_line = offset + limit - 1
-        truncated = total_lines > end_line
-        hint_parts = [f"Transcoded from {encoding.upper()} to UTF-8 for display. "
-                      "Text edits via patch/write_file would re-encode as UTF-8."]
-        if truncated:
-            hint_parts.append(
-                f"Use offset={end_line + 1} to continue reading "
-                f"(showing {offset}-{end_line} of {total_lines} lines)")
-        from tools.tool_output_limits import get_max_line_length
-        max_line_length = get_max_line_length()
-        truncated_lines = any(len(line) > max_line_length for line in content.split('\n'))
-        return ReadResult(
-            content=self._add_line_numbers(content, offset), total_lines=total_lines,
-            file_size=file_size, truncated=truncated, hint=" ".join(hint_parts),
-            truncated_lines=True if truncated_lines else None)
 
     def read_file(self, path: str, offset: int = 1, limit: int = 2000) -> ReadResult:
         """Read a file with pagination, binary detection, and line numbers.
@@ -937,6 +973,10 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         files are the host's (``uses_host_filesystem``: the file is on this host, path already native;
         Windows keeps the shell path since file_operations holds Git-Bash-style paths there).
         ``HERMES_NATIVE_FILE_READ=0`` turns the fast path off."""
+        if workspace_root.get() is not None:
+            if not self._lsp_local_only():
+                raise ValueError("A bound workspace requires the local filesystem backend.")
+            return True  # Shell fallbacks reopen unchecked pathnames.
         flag = os.environ.get("HERMES_NATIVE_FILE_READ", "1").strip().lower()
         if flag in ("0", "false", "no", "off"):
             return False
@@ -962,20 +1002,6 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
 
         full = path if os.path.isabs(path) else os.path.join(
             getattr(self.env, "cwd", None) or self.cwd, path)
-        try:
-            st = os.stat(full)
-        except (FileNotFoundError, NotADirectoryError):
-            if os.path.islink(full):  # dangling: an entry, not an absent path (``_probe_regular_file``)
-                return self._not_regular_error(path)
-            return self._read_file_missing(path, offset, limit)
-        except OSError:
-            return self._read_file_sequential(path, offset, limit)
-        if not _stat.S_ISREG(st.st_mode):
-            return self._not_regular_error(path)
-        file_size = st.st_size
-        if self._is_image(path):
-            return self._image_redirect_result(file_size)
-
         from tools.tool_output_limits import get_max_line_length
         clamp = 4 * get_max_line_length() + 1
         end_line = offset + limit - 1
@@ -988,7 +1014,15 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         last_byte = b""
         digest = hashlib.sha256()
         try:
-            with open(full, "rb") as fh:
+            if workspace_root.get() is None and not _stat.S_ISREG(os.stat(full).st_mode):
+                return self._not_regular_error(path)
+            with open(full, "rb", opener=_native_io.open_read_fd) as fh:
+                st = os.fstat(fh.fileno())
+                if not _stat.S_ISREG(st.st_mode):
+                    return self._not_regular_error(path)
+                file_size = st.st_size
+                if self._is_image(path):
+                    return self._image_redirect_result(file_size)
                 sample = fh.read(1000)
                 ext_binary = has_binary_extension(path)
                 if ext_binary or self._is_likely_binary_bytes(sample):
@@ -1024,7 +1058,15 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
                         total_lines += 1
                         lineno += 1
                         pos = nl + 1
-        except OSError:
+        except (FileNotFoundError, NotADirectoryError):
+            if workspace_root.get() is not None:
+                return ReadResult(error=f"File not found in workspace: {path}", not_found=True)
+            if os.path.islink(full):
+                return self._not_regular_error(path)
+            return self._read_file_missing(path, offset, limit)
+        except OSError as exc:
+            if workspace_root.get() is not None:
+                return ReadResult(error=str(exc))
             return self._read_file_sequential(path, offset, limit)
         if have_partial and offset <= lineno <= end_line:
             # ``sed`` prints a final line that lacks a newline; ``cut`` adds one.
@@ -1261,6 +1303,8 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         path = self._expand_path(path)
         file_size, status = self._probe_regular_file(path)
         if status == "missing":
+            if workspace_root.get() is not None:
+                return ReadResult(error=f"File not found: {path}", not_found=True)
             return self._suggest_similar_files(path)
         if status == "not_regular":
             return self._not_regular_error(path)
@@ -1305,6 +1349,11 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             return ReadResult(
                 file_size=file_size,
                 error=f"File is too large ({file_size:,} bytes, limit is {max_bytes:,})")
+        if workspace_root.get() is not None:
+            data, failed = self._read_exact_bytes(path, max_bytes)
+            if failed:
+                return ReadResult(error=failed.stdout)
+            return ReadResult(base64_content=base64.b64encode(data).decode("ascii"), file_size=len(data), is_binary=True)
         encoded = self._exec(f"base64 < {self._escape_shell_arg(path)}")
         if encoded.exit_code != 0:
             return ReadResult(error=f"Failed to read binary file: {encoded.stdout}")
@@ -1324,6 +1373,14 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         denied = get_write_denied_error(path, verb="Delete", entry=True)
         if denied:
             return WriteResult(error=denied)
+        if (root := workspace_root.get()) is not None:
+            target = Path(path)
+            try:
+                with workspace_directory_fd(root, target.parent) as parent:
+                    os.unlink(target.name, dir_fd=parent)
+            except FileNotFoundError:
+                pass
+            return WriteResult()
         # Path baked in via repr() for shell-independent quoting; no
         # ``unlink(missing_ok=True)`` (a 3.7 remote interpreter lacks it).
         snippet = (
@@ -1363,6 +1420,11 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             denied = get_write_denied_error(p, verb="Move", entry=True)
             if denied:
                 return WriteResult(error=denied)
+        if (root := workspace_root.get()) is not None:
+            source, dest = Path(src), Path(dst)
+            with workspace_directory_fd(root, source.parent) as src_fd, workspace_directory_fd(root, dest.parent) as dst_fd:
+                os.replace(source.name, dest.name, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+            return WriteResult()
         result = self._exec(f"mv {self._escape_shell_arg(src)} {self._escape_shell_arg(dst)}")
         if result.exit_code != 0:
             return WriteResult(error=f"Failed to move {src} -> {dst}: {result.stdout}")
@@ -1512,9 +1574,10 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         error. ``verified`` is None when the hash could not be taken."""
         try:
             disk_sha = _native_io.sha256_of(self._native_path(path)) if self._native_read_enabled() else None
-            hash_result = None if disk_sha else self._exec(f"sha256sum {self._escape_shell_arg(path)} 2>/dev/null")
-            if hash_result is not None and hash_result.exit_code == 0 and hash_result.stdout.strip():
-                disk_sha = hash_result.stdout.strip().split()[0]
+            if not disk_sha and workspace_root.get() is None:
+                hash_result = self._exec(f"sha256sum {self._escape_shell_arg(path)} 2>/dev/null")
+                if hash_result.exit_code == 0 and hash_result.stdout.strip():
+                    disk_sha = hash_result.stdout.strip().split()[0]
             if disk_sha:
                 if disk_sha != hashlib.sha256(content_bytes).hexdigest():
                     return False, WriteResult(error=(
@@ -1525,6 +1588,8 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
                 return True, None
         except Exception:
             pass
+        if workspace_root.get() is not None:
+            return False, WriteResult(error="Could not verify the written workspace file.")
         return None, None
 
     def write_file(self, path: str, content: str, pre_content: Optional[str] = None) -> WriteResult:
@@ -1584,7 +1649,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         # LSP diagnostics are a separate channel, fired only when the syntax tier is
         # clean (no point asking an LSP about a file that won't parse).
         lsp_diagnostics: Optional[str] = None
-        if lint_result.success or lint_result.skipped:
+        if workspace_root.get() is None and (lint_result.success or lint_result.skipped):
             lsp_diagnostics = self._maybe_lsp_diagnostics(
                 path, pre_content=pre_content, post_content=content, started=started) or None
         return WriteResult(

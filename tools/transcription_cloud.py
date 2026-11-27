@@ -23,7 +23,7 @@ from tools.transcription_common import (
     GROQ_BASE_URL, GROQ_MODELS, OPENAI_BASE_URL, OPENAI_MODELS, RETIRED_GROQ_MODELS, STTResponseError,
     XAI_STT_BASE_URL,
     _error_result, _get_stt_section, _lazy_ensure_quietly, _log_prompt_unsupported, _ok_result,
-    normalize_xai_stt_model)
+    normalize_xai_stt_model, private_audio_request, redact_audio_credentials)
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("tools.transcription_tools")
@@ -41,6 +41,7 @@ def _has_xai_stt_credentials() -> bool:
     return bool(resolve_xai_http_credentials().get("api_key"))
 
 
+@private_audio_request()
 def _with_openai_client(api_key: str, base_url: Optional[str], file_path: str, log_label: str, body):
     """Run ``body(client)`` on a fresh OpenAI SDK client; always closed. Transport shape comes from
     ``stt.openai.timeout`` / ``stt.openai.max_retries`` (defaults 60s, 1 retry; #112939) for every
@@ -60,7 +61,11 @@ def _with_openai_client(api_key: str, base_url: Optional[str], file_path: str, l
             max_retries=_config_number(openai_config, "max_retries", 1, cast=int),
         )
         try:
-            return body(client)
+            result = body(client)
+            for field in ("transcript", "error"):
+                if field in result:
+                    result[field] = redact_audio_credentials(result[field], api_key)
+            return result
         finally:
             close = getattr(client, "close", None)
             if callable(close):
@@ -71,26 +76,25 @@ def _with_openai_client(api_key: str, base_url: Optional[str], file_path: str, l
         except ImportError:  # pragma: no cover — callers gate on _HAS_OPENAI
             APIError = APIConnectionError = APITimeoutError = ()
         if isinstance(exc, PermissionError):
-            return _error_result(f"Permission denied: {file_path}")
+            return _error_result("Permission denied reading audio file.")
         if isinstance(exc, STTResponseError):
             # The provider's own message already reads as an error; no "Transcription failed:" prefix.
-            return _error_result(str(exc))
+            return _error_result(redact_audio_credentials(str(exc), api_key))
         for cls, label in ((APIConnectionError, "Connection error"), (APITimeoutError, "Request timeout"),
                            (APIError, "API error")):
             if isinstance(exc, cls):
-                return _error_result(f"{label}: {exc}")
-        logger.error("%s transcription failed: %s", log_label, exc, exc_info=True)
-        return _error_result(f"Transcription failed: {exc}")
+                return _error_result(f"{label}: {redact_audio_credentials(str(exc), api_key)}")
+        logger.error("%s transcription failed", log_label)
+        return _error_result(f"Transcription failed: {redact_audio_credentials(str(exc), api_key)}")
 
 
-def _cloud_failure(exc: BaseException, file_path: str, label: str, detail: Optional[str] = None) -> dict[str, Any]:
-    """Map a REST/SDK provider exception to the shared envelope (``label`` e.g. ``"xAI STT transcription"``)."""
+def _cloud_failure(exc: Exception, label: str, keys: list[str]) -> dict[str, Any]:
     if isinstance(exc, PermissionError):
-        return _error_result(f"Permission denied: {file_path}")
+        return _error_result("Permission denied reading audio file.")
     if isinstance(exc, STTResponseError):
-        return _error_result(str(exc))
-    logger.error("%s failed: %s", label, exc, exc_info=True)
-    return _error_result(f"{label} failed: {exc if detail is None else detail}")
+        return _error_result(redact_audio_credentials(str(exc), *keys))
+    logger.error("%s failed", label)
+    return _error_result(f"{label} failed: {type(exc).__name__}")
 
 
 def _sdk_prompt_kwargs(language: Optional[str], prompt: Optional[str]) -> dict[str, Any]:
@@ -121,8 +125,7 @@ def _transcribe_groq(
         # Shared normalizer, not ``str(transcription)``: a Groq-compatible endpoint answering with a
         # structured error object must not have its repr logged and returned as the transcript (#78098).
         transcript_text = _extract_transcript_text(transcription)
-        logger.info("Transcribed %s via Groq API (%s, lang=%s, %d chars)",
-                     Path(file_path).name, model_name, language or "auto", len(transcript_text))
+        logger.info("Transcribed audio via Groq API (%d chars)", len(transcript_text))
         return _ok_result(transcript_text, "groq")
     return _with_openai_client(api_key, GROQ_BASE_URL, file_path, "Groq", _run)
 
@@ -138,8 +141,8 @@ def _transcribe_openai(
     if api_key is None:
         try:
             api_key, fallback_base = _resolve_openai_audio_client_config()
-        except ValueError as exc:
-            return _error_result(str(exc))
+        except ValueError:
+            return _error_result("Could not resolve audio service credentials.")
         base_url = base_url or fallback_base
     # Language: hook override > stt.<provider>.language > stt.language > env > auto.
     language = language or _resolve_stt_language(provider_label)
@@ -163,7 +166,7 @@ def _transcribe_openai(
                     create_kwargs["extra_body"] = {"languages": [language]}
                 else:
                     create_kwargs["language"] = language
-                logger.debug("Using language hint '%s' for OpenAI STT", language)
+                logger.debug("Using configured language hint for OpenAI STT")
             if prompt:  # only when set so the bare request stays byte-identical
                 create_kwargs["prompt"] = prompt
             with open(path, "rb") as audio_file:
@@ -184,16 +187,15 @@ def _transcribe_openai(
                     if is_server_error:
                         raise
                     return _error_result(transcode_error)
-                logger.info("Retrying %s STT after transcoding %s to m4a (API rejected the original container)",
-                            provider_label, Path(file_path).name)
+                logger.info("Retrying %s STT after transcoding to m4a", provider_label)
                 transcription = _create_transcription(converted_path)
         transcript_text = _extract_transcript_text(transcription)
-        logger.info("Transcribed %s via %s (%s, %d chars)",
-                    Path(file_path).name, provider_label, model_name, len(transcript_text))
+        logger.info("Transcribed audio via %s (%d chars)", provider_label, len(transcript_text))
         return _ok_result(transcript_text, provider_label)
     return _with_openai_client(api_key, base_url, file_path, provider_label, _run)
 
 
+@private_audio_request()
 def _transcribe_mistral(
     file_path: str, model_name: str, *, language: Optional[str] = None, prompt: Optional[str] = None
 ) -> dict[str, Any]:
@@ -212,14 +214,14 @@ def _transcribe_mistral(
                 model=model_name, file={"content": audio_file, "file_name": Path(file_path).name},
                 **_sdk_prompt_kwargs(language, prompt))
         transcript_text = _extract_transcript_text(result)
-        logger.info("Transcribed %s via Mistral API (%s, %d chars)",
-                    Path(file_path).name, model_name, len(transcript_text))
-        return _ok_result(transcript_text, "mistral")
+        logger.info("Transcribed audio via Mistral API (%d chars)", len(transcript_text))
+        return _ok_result(redact_audio_credentials(transcript_text, api_key), "mistral")
     except Exception as e:
-        return _cloud_failure(e, file_path, "Mistral transcription", type(e).__name__)
+        return _cloud_failure(e, "Mistral transcription", [api_key])
 
 
 # ---- REST multipart backends (xAI, ElevenLabs) ----------------------------
+@private_audio_request()
 def _post_audio_multipart(url: str, headers: dict[str, str], file_path: str, data: dict[str, str]):
     import requests
     with open(file_path, "rb") as audio_file:
@@ -227,29 +229,19 @@ def _post_audio_multipart(url: str, headers: dict[str, str], file_path: str, dat
                              data=data, timeout=120)
 
 
-def _rest_provider(
-    file_path: str, provider: str, label: str, post: Callable[[], Any], extract_detail,
-    extract_text, log: Callable[[str, dict[str, Any]], None]) -> dict[str, Any]:
-    """Shared multipart REST flow: ``post()`` -> ``log(text, body)`` -> ok envelope. Non-200 ->
-    ``"<label> API error (HTTP n): detail"`` (JSON detail via *extract_detail*, else the first 300
-    body chars); empty text -> the ``no_speech`` envelope (silence is non-fatal); exceptions ->
-    ``_cloud_failure``."""
+def _rest_provider(provider: str, label: str, post: Callable[[], Any], extract_text, keys: list[str]) -> dict[str, Any]:
+    """Only the sanitized transcript crosses the provider boundary."""
     try:
         response = post()
         if response.status_code != 200:
-            try:
-                detail = extract_detail(response.json()) or response.text[:300]
-            except Exception:
-                detail = response.text[:300]
-            return _error_result(f"{label} API error (HTTP {response.status_code}): {detail}")
-        body = response.json()
-        transcript_text = extract_text(body)
-        if not transcript_text:
+            return _error_result(f"{label} API error (HTTP {response.status_code})")
+        transcript = redact_audio_credentials(extract_text(response.json()), *keys)
+        if not transcript:
             return _error_result(f"{label} returned empty transcript", no_speech=True)
-        log(transcript_text, body)
-        return _ok_result(transcript_text, provider)
-    except Exception as e:
-        return _cloud_failure(e, file_path, f"{label} transcription")
+        logger.info("Transcribed audio via %s (%d chars)", label, len(transcript))
+        return _ok_result(transcript, provider)
+    except Exception as exc:
+        return _cloud_failure(exc, f"{label} transcription", keys)
 
 
 def _transcribe_xai(
@@ -275,6 +267,7 @@ def _transcribe_xai(
         return _error_result("No xAI credentials found. Configure xAI OAuth in `hermes model` or set XAI_API_KEY")
     stt_config = _load_stt_config()
     xai_config = stt_config.get("xai") or {}
+    keys = [api_key]
 
     def _resolve_base_url(resolved_creds: dict[str, str]) -> str:
         # OAuth bearers are pinned to the resolver-validated origin; overrides apply to API keys only.
@@ -314,25 +307,13 @@ def _transcribe_xai(
                 refreshed_creds = resolve_xai_http_credentials(force_refresh=True, api_key_hint=api_key)
                 refreshed_key = str(refreshed_creds.get("api_key") or "").strip()
                 if refreshed_key and refreshed_key != api_key:
+                    keys.append(refreshed_key)
                     response = _post_transcription(refreshed_key, _resolve_base_url(refreshed_creds))
-            except Exception as retry_exc:
-                logger.warning("xAI STT OAuth refresh-and-retry after HTTP %d failed: %s",
-                               response.status_code, retry_exc)
+            except Exception:
+                logger.warning("xAI STT OAuth retry after HTTP %d failed", response.status_code)
         return response
 
-    def _log(transcript_text: str, result: dict[str, Any]) -> None:
-        logger.info("Transcribed %s via xAI Grok STT (lang=%s, %.1fs audio, %d chars)", Path(file_path).name,
-                    result.get("language", language), result.get("duration", 0), len(transcript_text))
-
-    return _rest_provider(file_path, "xai", "xAI STT", _post, lambda body: body.get("error", {}).get("message", ""),
-                          lambda body: body.get("text", "").strip(), _log)
-
-
-def _elevenlabs_error_detail(err_body: dict[str, Any]) -> str:
-    error_value = err_body.get("detail") or err_body.get("error")
-    if isinstance(error_value, dict):
-        return str(error_value.get("message") or error_value)
-    return str(error_value) if error_value else ""
+    return _rest_provider("xai", "xAI STT", _post, _extract_transcript_text, keys)
 
 
 def _transcribe_elevenlabs(
@@ -362,12 +343,7 @@ def _transcribe_elevenlabs(
             **({"language_code": language_code} if language_code else {})}
         return _post_audio_multipart(f"{base_url}/speech-to-text", {"xi-api-key": api_key}, file_path, data)
 
-    def _log(transcript_text: str, _body: dict[str, Any]) -> None:
-        logger.info("Transcribed %s via ElevenLabs Scribe (%s, %d chars)",
-                    Path(file_path).name, model_name, len(transcript_text))
-
-    return _rest_provider(file_path, "elevenlabs", "ElevenLabs STT", _post, _elevenlabs_error_detail,
-                          _extract_transcript_text, _log)
+    return _rest_provider("elevenlabs", "ElevenLabs STT", _post, _extract_transcript_text, [api_key])
 
 
 def _transcribe_deepinfra(

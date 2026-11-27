@@ -250,7 +250,8 @@ _SHELL_ENV_NAMES = frozenset({
 
 def _server_only_env(name: str) -> bool:
     key = name.upper()
-    return key.startswith(("AUTH_", "LLM_")) or key in {"SESSION_SECRET", "DB_ENCRYPTION_KEY"}
+    return (key.startswith(("AUTH_", "LLM_")) or key.endswith(("_HMAC_KEY", "_ENCRYPTION_KEY"))
+            or key in {"AGENT_BROKER_KEY", "SESSION_SECRET"})
 
 
 def _apply_profile_home(env: dict) -> None:

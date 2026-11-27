@@ -14,13 +14,13 @@ from __future__ import annotations
 from typing import Optional
 
 # Container id -> canonical file extension.
-CONTAINER_TO_EXT = {c: f".{c}" for c in ("m4a", "mp4", "ogg", "flac", "wav", "mp3", "aac", "webm")}
+CONTAINER_TO_EXT = {c: f".{c}" for c in ("m4a", "mp4", "ogg", "flac", "wav", "mp3", "aac", "webm", "caf")}
 
 # MP4 ftyp brands that mean "this is audio" (iOS voice notes use M4A ).
 _MP4_AUDIO_BRANDS = (b"m4a ", b"m4b ")
 
 # Unambiguous fixed prefixes (checked after ftyp/RIFF, which need bytes 8-11).
-_PREFIX_CONTAINERS = ((b"OggS", "ogg"), (b"fLaC", "flac"), (b"ID3", "mp3"))
+_PREFIX_CONTAINERS = ((b"OggS", "ogg"), (b"fLaC", "flac"), (b"ID3", "mp3"), (b"caff", "caf"))
 
 
 def sniff_container(data: bytes) -> Optional[str]:

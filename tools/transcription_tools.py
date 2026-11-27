@@ -22,11 +22,12 @@ from tempfile import TemporaryDirectory
 from typing import Optional, Dict, Any
 
 from utils import is_truthy_value
+from tools.file_tools_paths import workspace_root
 from tools.audio_http_providers import HttpOpenAICompatibleASRProvider
 from tools.transcription_common import (
     BUILTIN_STT_PROVIDERS, CLOUD_STT_PROVIDERS, DEFAULT_ELEVENLABS_STT_MODEL,
     DEFAULT_GROQ_STT_MODEL, DEFAULT_LOCAL_MODEL, DEFAULT_MISTRAL_STT_MODEL, DEFAULT_PROVIDER,
-    DEFAULT_STT_MODEL, LOCAL_STT_COMMAND_ENV, LOCAL_STT_LANGUAGE_ENV, MAX_FILE_SIZE,
+    DEFAULT_STT_MODEL, HARD_MAX_AUDIO_BYTES, LOCAL_STT_COMMAND_ENV, LOCAL_STT_LANGUAGE_ENV, MAX_FILE_SIZE,
     normalize_xai_stt_model, _error_result, _get_stt_section, _ok_result)
 from tools.transcription_audio import (
     _convert_caf_to_wav, _prepare_audio_for_transcription, _trim_silence_for_cloud_stt,
@@ -451,7 +452,7 @@ def _transcribe_prepared_audio(
     with ExitStack() as cleanup:
         # Never overwrite a neighboring WAV or leave converted voice notes behind.
         if remote and Path(file_path).suffix.lower() == ".caf":
-            work_dir = cleanup.enter_context(TemporaryDirectory(prefix="hermes-caf-", ignore_cleanup_errors=True))
+            work_dir = cleanup.enter_context(TemporaryDirectory(prefix="hermes-caf-", dir=workspace_root.get(), ignore_cleanup_errors=True))
             file_path = _convert_caf_to_wav(file_path, work_dir)
             if not file_path:
                 return _error_result("CAF audio could not be converted to WAV.")
@@ -594,7 +595,7 @@ def transcribe_audio(
         except ValueError as exc:
             return _error_result(str(exc), provider=provider)
     else:
-        limit = MAX_FILE_SIZE if source == "asr_transcribe" else None
+        limit = HARD_MAX_AUDIO_BYTES if source == "asr_transcribe" else None
     if limit is not None and os.path.getsize(file_path) > limit:
         return _error_result("Audio file exceeds the size limit.", provider=provider or "none")
     prepared_path, cleanup_dir, prep_error = _prepare_audio_for_transcription(file_path)

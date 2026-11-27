@@ -9,6 +9,7 @@ edits to the agent process cwd, e.g. the main repo during a worktree session).
 import logging
 import os
 import posixpath
+import stat
 import sys
 import time
 from contextlib import contextmanager
@@ -32,19 +33,74 @@ _SSH_HOME_RETRY_AFTER = 30.0
 _ssh_home_failed_at: dict[str, float] = {}
 
 workspace_root: ContextVar[Path | None] = ContextVar("workspace_root", default=None)
+_workspace_identity: ContextVar[tuple[Path, os.stat_result] | None] = ContextVar("workspace_identity", default=None)
+
+
+@contextmanager
+def workspace_directory_fd(workspace_root: str | Path, path: str | Path, *, create: bool = False):
+    """Hold a directory descriptor throughout an operation on its entries."""
+    path = Path(path)
+    if path.is_absolute():
+        path = path.relative_to(workspace_root)
+    if ".." in path.parts or has_unsafe_path_chars(str(path)):
+        raise ValueError("Invalid path in the bound workspace.")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(workspace_root, flags)
+    try:
+        bound = _workspace_identity.get()
+        if bound and bound[0] == Path(workspace_root) and not os.path.samestat(bound[1], os.fstat(fd)):
+            raise PermissionError("The bound workspace directory was replaced.")
+        for part in path.parts:
+            if create:
+                try:
+                    os.mkdir(part, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _open_workspace_file_at(parent_fd: int, name: str, flags: int) -> int:
+    # O_TRUNC takes effect at open, before a hard link or special file could be rejected.
+    if name in ("", ".", "..") or has_unsafe_path_chars(name):
+        raise ValueError("Invalid file path in the bound workspace.")
+    fd = os.open(name, (flags & ~os.O_TRUNC) | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=parent_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise PermissionError("Workspace files must be regular files with a single link.")
+        if flags & os.O_TRUNC:
+            os.ftruncate(fd, 0)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def open_workspace_path_fd(workspace_root: str | Path, rel_path: str | Path, flags: int = os.O_RDONLY) -> int:
+    """Open a workspace file without following links. The caller owns the descriptor."""
+    path = Path(rel_path)
+    with workspace_directory_fd(workspace_root, path.parent) as parent:
+        return _open_workspace_file_at(parent, path.name, flags)
 
 
 @contextmanager
 def bind_workspace_root(root: str | Path):
     """Bind the server-selected local filesystem root for this execution context."""
-    directory = Path(root).resolve(strict=True)
-    if not directory.is_dir():
-        raise ValueError("Workspace root must be a directory.")
-    token = workspace_root.set(directory)
-    try:
-        yield
-    finally:
-        workspace_root.reset(token)
+    root = Path(root).absolute()
+    directory = root.parent.resolve(strict=True) / root.name
+    with workspace_directory_fd(directory, ".") as fd:
+        token = workspace_root.set(directory)
+        identity = _workspace_identity.set((directory, os.fstat(fd)))
+        try:
+            yield
+        finally:
+            _workspace_identity.reset(identity)
+            workspace_root.reset(token)
 
 
 def _workspace_path(path: str, task_id: str) -> Path:
@@ -60,9 +116,9 @@ def _workspace_path(path: str, task_id: str) -> Path:
     if not candidate.is_relative_to(root):
         raise ValueError("Path is outside the bound workspace.")
     resolved = Path(os.path.realpath(candidate))
-    if not resolved.is_relative_to(root) or has_unsafe_path_chars(str(resolved)):
-        raise ValueError("Path is outside the bound workspace or contains invalid characters.")
-    return resolved
+    if resolved != candidate:
+        raise ValueError("Symlinks are not allowed in the bound workspace.")
+    return candidate
 
 
 def _expand_tilde(path: str, task_id: str = "default") -> str:

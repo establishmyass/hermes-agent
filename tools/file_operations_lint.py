@@ -11,6 +11,7 @@ import os
 import tomllib
 from typing import Callable, Dict, Optional
 
+from tools.file_tools_paths import workspace_root
 from tools.file_operations_common import ExecuteResult, LintResult
 
 logger = logging.getLogger(__name__)
@@ -157,6 +158,8 @@ class LintMixin:
             if err == "__SKIP__":
                 return LintResult(skipped=True, message=f"No linter available for {ext} (missing dependency)")
             return LintResult(success=ok, output="" if ok else err)
+        if workspace_root.get() is not None:
+            return LintResult(skipped=True, message="Workspace lint requires an in-process linter")
         if ext not in LINTERS:
             return LintResult(skipped=True, message=f"No linter for {ext} files")
         # Single-file tsc can't read tsconfig.json and floods phantom TS2307/TS2339
