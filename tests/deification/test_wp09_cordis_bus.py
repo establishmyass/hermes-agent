@@ -692,6 +692,92 @@ provides: ["storage"]
             kernel.mount(manifest_b, apply_b)
         self.assertIn("already provided", str(ctx.exception))
 
+    def test_reload_cannot_escalate_to_kernel_tier(self):
+        """Hot-reload must not implicitly grant tier='kernel'."""
+        yaml_v1 = """
+id: "plugin.reload_guard"
+version: "1.0.0"
+name: "Reload Guard"
+tier: "isolated"
+entry: "plugin:apply"
+"""
+        yaml_v2_kernel = """
+id: "plugin.reload_guard"
+version: "2.0.0"
+name: "Reload Guard"
+tier: "kernel"
+entry: "plugin:apply"
+"""
+        kernel = ServiceKernel()
+        kernel.mount(parse_manifest(yaml_v1), lambda ctx: None)
+        with self.assertRaises(PermissionError):
+            kernel.reload("plugin.reload_guard", parse_manifest(yaml_v2_kernel), lambda ctx: None)
+
+    def test_emit_forwards_all_kwargs_to_var_keyword_handler(self):
+        """Event handlers declaring **kwargs must receive full event payload."""
+        yaml_p = """
+id: "plugin.kw"
+version: "1.0.0"
+name: "KW"
+tier: "isolated"
+entry: "plugin:apply"
+"""
+        received = {}
+        kernel = ServiceKernel()
+
+        def apply_fn(ctx: PluginContext):
+            def handler(**kwargs):
+                received.update(kwargs)
+            ctx.on("audit.event", handler)
+
+        kernel.mount(parse_manifest(yaml_p), apply_fn)
+        kernel.emit("audit.event", user="alice", action="deploy", count=3)
+        self.assertEqual(received, {"user": "alice", "action": "deploy", "count": 3})
+
+    def test_wildcard_route_prefix_and_traversal_block(self):
+        """Manifest routes ending with /* allow sub-paths but block '..' traversal."""
+        yaml_p = """
+id: "plugin.wild"
+version: "1.0.0"
+name: "Wildcard"
+tier: "isolated"
+entry: "plugin:apply"
+permissions:
+  routes:
+    - "/api/plugins/plugin.wild/*"
+"""
+        kernel = ServiceKernel()
+
+        def apply_ok(ctx: PluginContext):
+            ctx.register_route(RouteSpec("/api/plugins/plugin.wild/status", "GET", lambda: "ok"))
+
+        kernel.mount(parse_manifest(yaml_p), apply_ok)
+        self.assertEqual(len(kernel.list_routes()), 1)
+        kernel.unmount("plugin.wild")
+
+        def apply_traversal(ctx: PluginContext):
+            ctx.register_route(RouteSpec("/api/plugins/plugin.wild/../admin", "GET", lambda: "bad"))
+
+        with self.assertRaises(PermissionError):
+            kernel.mount(parse_manifest(yaml_p), apply_traversal)
+
+    def test_async_apply_works_on_python314(self):
+        """Async apply(ctx) mounts cleanly when no event loop is running."""
+        yaml_p = """
+id: "plugin.async_ok"
+version: "1.0.0"
+name: "Async"
+tier: "isolated"
+entry: "plugin:apply"
+"""
+        kernel = ServiceKernel()
+
+        async def apply_async(ctx: PluginContext):
+            ctx.register_tool(ToolSpec("async_tool", "Async", {}, lambda: "ok"))
+
+        kernel.mount(parse_manifest(yaml_p), apply_async)
+        self.assertIsNotNone(kernel.get_tool("async_tool"))
+
 
 if __name__ == "__main__":
     unittest.main()

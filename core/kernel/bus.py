@@ -137,11 +137,25 @@ class PluginContext:
 
     def register_route(self, spec: RouteSpec) -> Disposer:
         """
-        Register an HTTP route. Enforces that spec.path matches manifest permissions.routes.
+        Register an HTTP route. Enforces that spec.path matches manifest permissions.routes
+        (exact match or trailing '/*' prefix match) and rejects path traversal segments.
         Returns a disposer that unregisters the route.
         """
-        # Permission check: route must be in manifest
-        if spec.path not in self._manifest.permissions.routes:
+        if ".." in spec.path.split("/"):
+            raise PermissionError(
+                f"Route '{spec.path}' contains forbidden traversal segment for plugin {self._plugin_id}"
+            )
+        allowed = False
+        for pattern in self._manifest.permissions.routes:
+            if pattern.endswith("/*"):
+                prefix = pattern[:-1]  # keep trailing '/'
+                if spec.path.startswith(prefix):
+                    allowed = True
+                    break
+            elif spec.path == pattern:
+                allowed = True
+                break
+        if not allowed:
             raise PermissionError(
                 f"Route '{spec.path}' not declared in manifest permissions.routes for plugin {self._plugin_id}"
             )
@@ -259,17 +273,15 @@ class ServiceKernel:
         try:
             # Support both sync and async apply functions
             if inspect.iscoroutinefunction(apply_fn):
-                # Run async apply_fn
                 import asyncio
-                loop = asyncio.get_event_loop()
-                if loop.is_running():
-                    # If we're already in an async context, we can't use run_until_complete
-                    # For now, we'll raise an error - in production this would need proper async support
+                try:
+                    asyncio.get_running_loop()
+                except RuntimeError:
+                    asyncio.run(apply_fn(ctx))
+                else:
                     raise RuntimeError(
                         "Async apply functions not supported in running event loop context"
                     )
-                else:
-                    loop.run_until_complete(apply_fn(ctx))
             else:
                 apply_fn(ctx)
 
@@ -315,29 +327,47 @@ class ServiceKernel:
         plugin_id: str,
         new_manifest: PluginManifest,
         new_apply_fn: Callable[[PluginContext], Any],
+        *,
+        allow_kernel_tier: bool = False,
     ) -> PluginScope:
         """
         Hot-reload: atomically unmount old version and mount new version.
+        Never escalates tier implicitly: callers must pass allow_kernel_tier=True explicitly.
         """
+        if new_manifest.id != plugin_id:
+            raise ValueError(
+                f"Reload manifest id '{new_manifest.id}' does not match plugin_id '{plugin_id}'"
+            )
+        if new_manifest.tier == "kernel" and not allow_kernel_tier:
+            raise PermissionError(
+                f"Plugin {plugin_id} reload requires tier='kernel' but allow_kernel_tier=False"
+            )
         logger.info(f"Reloading plugin {plugin_id}")
         self.unmount(plugin_id)
-        return self.mount(new_manifest, new_apply_fn, allow_kernel_tier=True)
+        return self.mount(new_manifest, new_apply_fn, allow_kernel_tier=allow_kernel_tier)
 
     def emit(self, event_name: str, **kwargs: Any) -> None:
         """
         Emit an event to all registered handlers.
-        Each handler receives only the kwargs it accepts (signature inspection).
+        Each handler receives only the kwargs it accepts (or all kwargs if **kwargs is declared).
         """
         handlers = self._hooks.get(event_name, [])
         for plugin_id, handler in handlers:
             try:
-                # Inspect handler signature and filter kwargs
                 sig = inspect.signature(handler)
-                filtered_kwargs = {}
-                for param_name in sig.parameters:
-                    if param_name in kwargs:
-                        filtered_kwargs[param_name] = kwargs[param_name]
-                handler(**filtered_kwargs)
+                has_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                )
+                if has_var_kw:
+                    handler(**kwargs)
+                else:
+                    filtered_kwargs = {
+                        param_name: kwargs[param_name]
+                        for param_name in sig.parameters
+                        if param_name in kwargs
+                    }
+                    handler(**filtered_kwargs)
             except Exception:
                 logger.exception(
                     f"Error in event handler for {event_name} in plugin {plugin_id}"
