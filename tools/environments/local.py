@@ -238,6 +238,21 @@ def _resolve_safe_cwd(cwd: str) -> str:
 
 
 # --- Child-process environment construction ---
+_SHELL_ENV_NAMES = frozenset({
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE",
+    "LC_MESSAGES", "LC_COLLATE", "LC_NUMERIC", "LC_TIME", "TERM", "COLORTERM", "TZ",
+    "TMPDIR", "TEMP", "TMP", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
+    "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "WAYLAND_DISPLAY",
+    "HERMES_HOME", "TERMINAL_HOME_MODE", "HERMES_REAL_HOME", "HERMES_PROFILE", "VIRTUAL_ENV",
+    "HERMES_RUNTIME_DIR", "HERMES_SCRATCH_DIR", "PYTHONUTF8", "SSL_CERT_FILE", "SSL_CERT_DIR",
+})
+
+
+def _server_only_env(name: str) -> bool:
+    key = name.upper()
+    return key.startswith(("AUTH_", "LLM_")) or key in {"SESSION_SECRET", "DB_ENCRYPTION_KEY"}
+
+
 def _apply_profile_home(env: dict) -> None:
     """Bridge the context-local HERMES_HOME override, then the subprocess HOME contract."""
     from hermes_constants import apply_subprocess_home_env, get_hermes_home_override
@@ -282,11 +297,14 @@ def _inject_session_context_env(env: dict) -> None:
 def _filter_secret_env(
     items: Mapping[str, str], out: dict, *, unwrap_force: bool,
     plugin_strip: frozenset = frozenset()) -> None:
-    """Copy *items* into *out*, dropping Hermes-managed secrets. ``_HERMES_FORCE_<NAME>``
-    unwraps to ``NAME`` when ``unwrap_force`` (caller extras / terminal env), else is
-    dropped. Blocklisted names survive only via env_passthrough registration or as
-    context-entitled first-party ``BUZZ_*`` vars; the latter are used directly, never
-    scope-resolved (UnscopedSecretError under multiplex)."""
+    """Inherit allowlisted shell settings. Explicit caller extras still pass the credential scrub."""
+    from agent.session_client_env import TOOL_ENV, tool_env
+    from gateway.session_context import _VAR_MAP
+    from tools.code_execution_env import _WINDOWS_ESSENTIAL_ENV_VARS
+
+    allowed = _SHELL_ENV_NAMES.union(TOOL_ENV, tool_env(), _VAR_MAP)
+    if _IS_WINDOWS:
+        allowed |= _WINDOWS_ESSENTIAL_ENV_VARS
     try:
         from tools.env_passthrough import is_env_passthrough, resolve_passthrough_value
     except Exception:
@@ -298,13 +316,12 @@ def _filter_secret_env(
             if not unwrap_force:
                 continue
             key = key[len(_HERMES_PROVIDER_ENV_FORCE_PREFIX):]
-            if not _is_hermes_internal_secret(key):
-                out[key] = value
-            continue
-        if _is_hermes_internal_secret(key) or key.upper() in plugin_strip_folded:
+        if _server_only_env(key) or _is_hermes_internal_secret(key) or key.upper() in plugin_strip_folded:
             continue
         first_party = _is_terminal_first_party_env(key)
         passthrough = is_env_passthrough(key)
+        if not (unwrap_force or key in allowed or (_IS_WINDOWS and key.upper() in allowed) or passthrough or first_party):
+            continue
         if _is_provider_env_blocklisted(key, registered) and not (passthrough or first_party):
             continue
         if passthrough and not first_party:
@@ -339,7 +356,8 @@ def _scrubbed_env(parts, plugin_strip: frozenset, fix_path) -> dict:
     # Unguarded on purpose: a scope/config failure here must be loud, not silently drop the
     # declared secret again (#114209); _scrub_child_env calls it the same way.
     from tools.env_passthrough import scoped_passthrough_additions
-    out.update((k, v) for k, v in scoped_passthrough_additions(out).items() if k not in plugin_strip)
+    out.update((k, v) for k, v in scoped_passthrough_additions(out).items()
+               if k not in plugin_strip and not _server_only_env(k))
     path_key = _path_env_key(out)
     # Keep bare ``hermes`` invocations available to child jobs even when the gateway was launched by a
     # service manager or cron without the console script's directory on PATH. The terminal environment
@@ -390,7 +408,7 @@ def _scrub_credentials(env: dict, *, inherit_credentials: bool) -> dict:
     registered = _registry_adapter_secret_env() | _home_declared_key_env()  # home_secrets already strip above
     drop_bridge_markers(env)
     for key in list(env):
-        if (key.upper() in strip_folded
+        if (key.upper() in strip_folded or (not inherit_credentials and _server_only_env(key))
                 or (not inherit_credentials and _is_provider_env_blocklisted(key, registered))
                 or key.startswith(_HERMES_PROVIDER_ENV_FORCE_PREFIX)
                 or _is_hermes_internal_secret(key)):
@@ -881,8 +899,8 @@ def _make_run_env(env: dict) -> dict:
     from agent.session_client_env import toolchain_environ
     base = routed_terminal_base()
     run_env = _scrubbed_env(
-        [(dict(toolchain_environ(base) | env), True)],
-        frozenset(),
+        [(toolchain_environ(base), False), (env, True)],
+        _plugin_terminal_env_strip_keys(),
         lambda p: _user_tools_first(_append_missing_sane_path_entries(p)),
     )
     # While this profile's Bot Desktop is running, its DISPLAY/XAUTHORITY/DBUS ride along so GUI

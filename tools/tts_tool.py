@@ -24,7 +24,9 @@ from typing import Callable, Dict, Any, List, Optional
 
 import copy
 
+from agent.tts_provider import resolve_output_format
 from hermes_constants import display_hermes_home, get_hermes_dir
+from tools.audio_http_providers import HttpOpenAICompatibleTTSProvider
 
 logger = logging.getLogger(__name__)
 
@@ -345,6 +347,16 @@ def _resolve_output_base(
         file_path = Path(output_path).expanduser()
         if command_provider_config is not None:
             file_path = _configured_command_tts_output_path(file_path, command_provider_config)
+        elif provider == HttpOpenAICompatibleTTSProvider.name:
+            if not file_path.name:
+                return None, _error_json("An audio output filename is required.")
+            file_path = file_path.with_suffix("." + resolve_output_format(file_path.suffix[1:]))
+        from tools.file_tools_paths import _resolve_path_for_task, workspace_root
+        if workspace_root.get() is not None:
+            try:
+                file_path = _resolve_path_for_task(str(file_path))
+            except ValueError as exc:
+                return None, _error_json(str(exc))
         from agent.file_safety import is_write_approval_required, is_write_denied
         if is_write_denied(str(file_path)) or is_write_approval_required(str(file_path)):
             return None, _error_json(
@@ -388,6 +400,10 @@ def _text_to_speech_single(
             logger.info("Generating speech with command TTS provider '%s'...", provider)
             file_str = _generate_command_tts(
                 text, file_str, provider, command_provider_config, tts_config)
+        elif provider == HttpOpenAICompatibleTTSProvider.name:
+            backend = HttpOpenAICompatibleTTSProvider.from_config(tts_config)
+            file_str = backend.synthesize(text, file_str, voice=tts_config.get("voice"),
+                                          speed=tts_config.get("speed"), format=Path(file_str).suffix[1:])
         # Plugin-registered TTS backend (issue #30398). Fires when the configured provider is neither a
         # built-in nor a command-type entry, AND a plugin is registered under that name. The walrus binds
         # `_plugin_path` only when the dispatcher returns a path (i.e. a plugin was actually found); a None
@@ -620,6 +636,12 @@ def check_tts_requirements() -> bool:
     provider = _get_provider(tts_config)
     if _resolve_command_provider_config(provider, tts_config) is not None:
         return True
+    if provider == HttpOpenAICompatibleTTSProvider.name:
+        try:
+            HttpOpenAICompatibleTTSProvider.from_config(tts_config)
+            return True
+        except ValueError:
+            return False
     check = _BUILTIN_REQUIREMENTS.get(provider)
     if check is not None:
         return bool(check()) or _ready_after_first_use_install(provider)

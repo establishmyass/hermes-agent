@@ -6,7 +6,6 @@ schemas sent to the model) and handle_function_call() (dispatch with
 hooks/middleware) plus registry pass-throughs.
 """
 
-import os
 import json
 import re
 import asyncio
@@ -43,24 +42,6 @@ def suppress_post_tool_call_hook(suppressed: bool = True):
 
 # Platform-bundle names already flagged in disabled_toolsets (advisory logged once per name).
 _WARNED_DISABLED_BUNDLES: set = set()
-
-
-def _is_delegated_child_context() -> bool:
-    try:
-        from agent.delegation_context import is_delegated_child_context
-        return is_delegated_child_context()
-    except Exception:
-        return False
-
-
-def _is_dispatcher_owned_worker() -> bool:
-    """False when HERMES_KANBAN_* is present but this execution does not own it
-    (delegate_task child, or a cron job fired in-process from a worker)."""
-    try:
-        from agent.delegation_context import is_dispatcher_owned_worker_context
-        return is_dispatcher_owned_worker_context()
-    except Exception:
-        return True
 
 
 # --- Async bridging (single source of truth; registry.dispatch uses it too) ---
@@ -178,7 +159,6 @@ _LEGACY_TOOLSET_MAP = {
     "web_tools": ["web_search", "web_extract"],
     "terminal_tools": ["terminal"],
     "vision_tools": ["vision_analyze"],
-    "image_tools": ["image_generate"],
     "skills_tools": ["skills_list", "skill_view", "skill_manage"],
     "cronjob_tools": ["cronjob_manage"],
     "file_tools": ["read_file", "write_file", "patch", "search_files"],
@@ -275,7 +255,7 @@ def _tool_defs_cache_key(
 
     Covers every argument plus everything that changes the result without one:
     registry generation, check_fn cache epoch, config.yaml stat signature (dynamic
-    schemas), kanban context, profile scope. check_fn verdicts expire the entry
+    schemas), profile scope. check_fn verdicts expire the entry
     itself (see get_tool_definitions).
     """
     profile_scope = check_fn_cache_scope()
@@ -291,8 +271,7 @@ def _tool_defs_cache_key(
     return (
         registry.current_scope_key(), frozenset(enabled_toolsets) if enabled_toolsets is not None else None,
         frozenset(disabled_toolsets) if disabled_toolsets else None, registry._generation, cfg_fp,
-        bool(os.environ.get("HERMES_KANBAN_TASK")), bool(skip_tool_search_assembly),
-        _is_delegated_child_context(), _is_dispatcher_owned_worker(), profile_scope, check_fn_cache_epoch(),
+        bool(skip_tool_search_assembly), profile_scope, check_fn_cache_epoch(),
         hosted_scope() is not None,
     )
 
@@ -334,13 +313,7 @@ def _select_tool_names(enabled_toolsets: Optional[list[str]], disabled_toolsets:
     """Tool names requested by the toolset selection (before check_fn filtering)."""
     tools: set = set()
     if enabled_toolsets is not None:
-        enabled = list(enabled_toolsets)
-        # Dispatcher-spawned kanban workers always get the lifecycle handoff
-        # tools, even when the assignee profile restricts its chat toolsets.
-        if (os.environ.get("HERMES_KANBAN_TASK") and not _is_delegated_child_context()
-                and _is_dispatcher_owned_worker() and "kanban" not in enabled):
-            enabled.append("kanban")
-        _apply_toolset_selection(tools, enabled, quiet_mode, disable=False)
+        _apply_toolset_selection(tools, enabled_toolsets, quiet_mode, disable=False)
     else:
         from toolsets import TOOLSET_SESSION_PLATFORMS, get_all_toolsets
         for ts_name in get_all_toolsets():
@@ -370,18 +343,6 @@ def _rewrite_execute_code(td: dict[str, Any], available: set) -> Optional[dict[s
     # configured or the toolset is disabled (#560-discord).
     from tools.code_execution_tool import SANDBOX_ALLOWED_TOOLS, build_execute_code_schema, _get_execution_mode
     return _fn_def(build_execute_code_schema(SANDBOX_ALLOWED_TOOLS & available, mode=_get_execution_mode()))
-
-
-def _discord_rewriter(schema_fn_name: str):
-    """Schema depends on the bot's privileged intents and the config action allowlist; None drops the tool."""
-    def _rewrite(td: dict[str, Any], available: set) -> Optional[dict[str, Any]]:
-        try:
-            from tools import discord_tool as _dt
-            dynamic = getattr(_dt, schema_fn_name)()
-        except Exception:
-            dynamic = None
-        return None if dynamic is None else _fn_def(dynamic)
-    return _rewrite
 
 
 def _rewrite_browser_cdp(td: dict[str, Any], available: set) -> Optional[dict[str, Any]]:
@@ -455,16 +416,10 @@ _VAULT_INPUT_TOOL_HINT = "the browser's input tool"
 def _rewrite_browser_vault(td: dict[str, Any], available: set) -> Optional[dict[str, Any]]:
     """Name the concrete input tool for typing the login identifier (`fill_input` inside browser_exec code).
     Resolved here because the two live in different toolsets."""
-    preview = "drive_preview" in available
-    if "browser_exec" in available:
-        concrete = "`fill_input` inside browser_exec" + (
-            " (or drive_preview action=type on the in-app browser)" if preview else "")
-    elif preview:
-        concrete = "drive_preview action=type"
-    else:
+    if "browser_exec" not in available:
         return td
     fn = td["function"]
-    return _fn_def({**fn, "description": fn.get("description", "").replace(_VAULT_INPUT_TOOL_HINT, concrete)})
+    return _fn_def({**fn, "description": fn.get("description", "").replace(_VAULT_INPUT_TOOL_HINT, "`fill_input` inside browser_exec")})
 
 
 _VAULT_NO_PASSWORD_NOTE = (" Vault: on a login, checkout or 2FA form, call browser_vault through tool_call (action=list first). "
@@ -479,10 +434,7 @@ def _rewrite_input_tool_for_vault(td: dict[str, Any], available: set) -> Optiona
     if "browser_vault" not in available:
         return td
     fn = td["function"]
-    note = _VAULT_NO_PASSWORD_NOTE
-    if fn["name"] == "drive_preview":
-        note += " For this in-app page pass target=preview (the default when no managed browser page is open)."
-    return _fn_def({**fn, "description": fn.get("description", "") + note})
+    return _fn_def({**fn, "description": fn.get("description", "") + _VAULT_NO_PASSWORD_NOTE})
 
 
 def _compose_rewriters(*fns):
@@ -497,12 +449,9 @@ def _compose_rewriters(*fns):
 
 _DYNAMIC_SCHEMA_REWRITERS = {
     "execute_code": _rewrite_execute_code,
-    "discord": _discord_rewriter("get_dynamic_schema_core"),
-    "discord_admin": _discord_rewriter("get_dynamic_schema_admin"),
     "browser_cdp": _rewrite_browser_cdp,
     "browser_exec": _compose_rewriters(_rewrite_browser_exec, _rewrite_browser_exec_vision, _rewrite_input_tool_for_vault),
     "browser_vault": _rewrite_browser_vault,
-    "drive_preview": _rewrite_input_tool_for_vault,
     "delegate_task": _rewrite_delegate_task,
     "terminal": _rewrite_terminal,
 }
@@ -535,15 +484,7 @@ def _compute_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disa
                               quiet_mode: bool = False, skip_tool_search_assembly: bool = False) -> list[dict[str, Any]]:
     """Uncached implementation of :func:`get_tool_definitions`."""
     tools_to_include = _select_tool_names(enabled_toolsets, disabled_toolsets, quiet_mode)
-    # Selection is per schema, not per process/profile. Kanban's local checks
-    # are uncached; the outer definitions cache already keys on this selection.
-    # WP-01: tools.kanban_toolset_context was removed; using no-op context manager
-    from contextlib import contextmanager
-    @contextmanager
-    def _noop_kanban_ctx(x):
-        yield
-    with _noop_kanban_ctx(enabled_toolsets):
-        filtered_tools = _apply_dynamic_schemas(registry.get_definitions(tools_to_include, quiet=quiet_mode))
+    filtered_tools = _apply_dynamic_schemas(registry.get_definitions(tools_to_include, quiet=quiet_mode))
     global _last_resolved_tool_names
     _last_resolved_tool_names = [t["function"]["name"] for t in filtered_tools]
 
@@ -774,10 +715,6 @@ def _dispatch_bridge_tool(function_name: str, function_args: dict[str, Any],
     underlying_name, underlying_args, err = ts.resolve_underlying_call(args, ts.session_tool_names(current_defs))
     if err or not underlying_name:
         return tool_error(err or "tool_call could not be resolved"), None
-    if underlying_name == ts.CONNECTOR_BATCH_SENTINEL:
-        if not ts.connections_in_scope(current_defs):
-            return tool_error("Connectors are not available in this session."), None
-        return None, (underlying_name, underlying_args)
     # Defense in depth: resolve_underlying_call only checks the global
     # registry; also require membership in the session-scoped catalog.
     # Session-gated GUI tools fail fast with their real reason (#120413):
@@ -883,13 +820,6 @@ def _execute_tool(function_name: str, function_args: dict[str, Any], original_ar
         dispatch_kwargs["turn_origin"] = turn_origin
 
     def _dispatch(next_args: dict[str, Any]) -> Any:
-        # WP-01: tools.connectors was removed; using no-op connector check
-        def is_connector_name(fn_name):
-            """No-op replacement for deleted tools.connectors.is_connector_name."""
-            return False
-        if is_connector_name(function_name):
-            # Connector dispatch was removed in WP-01; never reached
-            return None
         return registry.dispatch(function_name, next_args, **dispatch_kwargs)
 
     with _approval_observability(ids):
@@ -968,34 +898,15 @@ def handle_function_call(
         result, underlying = bridged
         if underlying is None:
             return _emit(result, duration_ms=_elapsed_ms(start))
-        # WP-01: tools.connectors batch dispatch was removed; skip batch handling
-        CONNECTOR_BATCH_SENTINEL = None
-        if underlying[0] == CONNECTOR_BATCH_SENTINEL:
-            # Connector batch dispatch never reached in this version
-            return _emit(None, duration_ms=_elapsed_ms(start))
         # The caller's skip_* flags describe the WRAPPER call it already policed, never the
         # underlying tool: forwarding them left the real tool with no pre_tool_call hook,
-        # no request middleware and no execution middleware at all. Same rule as the
-        # connector batch re-dispatch (tools/connectors/dispatch.py).
+        # no request middleware and no execution middleware at all.
         return handle_function_call(
             *underlying, **asdict(ids), user_task=user_task, enabled_tools=enabled_tools,
             skip_pre_tool_call_hook=False, skip_tool_request_middleware=False,
             skip_tool_execution_middleware=False, tool_request_middleware_trace=list(trace),
             enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets,
         )
-
-    # WP-01: tools.connectors was removed; using no-op connector check
-    def is_connector_name(fn_name):
-        """No-op replacement for deleted tools.connectors.is_connector_name."""
-        return False
-    def parse_connector_name(fn_name):
-        """No-op replacement for deleted tools.connectors.gateway.names.parse_connector_name."""
-        return None
-    if function_name == "manage_connections" or is_connector_name(function_name):
-        if "manage_connections" not in _select_tool_names(enabled_toolsets, disabled_toolsets, quiet_mode=True):
-            return _emit(tool_error("Connectors are not available in this session."))
-        if is_connector_name(function_name) and parse_connector_name(function_name) is None:
-            return _emit(tool_error("Malformed connector tool name; expected connectors__<connector>__{tool}."))
 
     original_args = dict(function_args)
     if not skip_tool_request_middleware:

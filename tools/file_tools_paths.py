@@ -11,9 +11,12 @@ import os
 import posixpath
 import sys
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path, PurePosixPath
 
 from agent.runtime_self_protection import split_entry
+from tools.path_security import has_traversal_component, has_unsafe_path_chars
 from tools.terminal_tool_config import _is_container_backend
 
 logger = logging.getLogger(__name__)
@@ -28,6 +31,39 @@ _ENV_CLASS_NAME_HINTS = ("local", "ssh", "docker", "modal", "daytona")
 _SSH_HOME_RETRY_AFTER = 30.0
 _ssh_home_failed_at: dict[str, float] = {}
 
+workspace_root: ContextVar[Path | None] = ContextVar("workspace_root", default=None)
+
+
+@contextmanager
+def bind_workspace_root(root: str | Path):
+    """Bind the server-selected local filesystem root for this execution context."""
+    directory = Path(root).resolve(strict=True)
+    if not directory.is_dir():
+        raise ValueError("Workspace root must be a directory.")
+    token = workspace_root.set(directory)
+    try:
+        yield
+    finally:
+        workspace_root.reset(token)
+
+
+def _workspace_path(path: str, task_id: str) -> Path:
+    from agent.file_safety import get_nt_namespace_error
+    from tools.environments.sandbox_scope import hosted_scope
+
+    if hosted_scope() is not None or _terminal_env_type_for_task(task_id) != "local":
+        raise ValueError("A bound local workspace requires the local filesystem backend.")
+    if get_nt_namespace_error(path) or has_traversal_component(path) or has_unsafe_path_chars(path):
+        raise ValueError("Invalid path in the bound workspace.")
+    root = workspace_root.get()
+    candidate = root / os.path.expanduser(path)
+    if not candidate.is_relative_to(root):
+        raise ValueError("Path is outside the bound workspace.")
+    resolved = Path(os.path.realpath(candidate))
+    if not resolved.is_relative_to(root) or has_unsafe_path_chars(str(resolved)):
+        raise ValueError("Path is outside the bound workspace or contains invalid characters.")
+    return resolved
+
 
 def _expand_tilde(path: str, task_id: str = "default") -> str:
     """Expand ``~`` using the effective profile home (``get_subprocess_home``) so
@@ -36,6 +72,9 @@ def _expand_tilde(path: str, task_id: str = "default") -> str:
     This mirrors ``hermes_constants.get_subprocess_home()`` so that ``~`` resolves consistently regardless
     of whether the tool runs interactively or inside a gateway-driven cron job (#48552).
     """
+    # The write/patch precheck calls here before its best-effort resolution fallbacks.
+    if workspace_root.get() is not None:
+        _workspace_path(path, task_id)
     if not path or "~" not in path:
         return path
     from tools.environments.sandbox_scope import hosted_scope
@@ -71,6 +110,12 @@ def _expand_sandbox_tilde(path: str, task_id: str = "default") -> str:
 def _hosted_tilde(path: str, task_id: str = "default") -> str:
     """*path* with a hosted ``~`` expanded against the sandbox's home, for a tool that sends the path as given;
     unchanged outside a hosted scope."""
+    if workspace_root.get() is not None:
+        resolved = _workspace_path(path, task_id)
+        # Search's missing-path recovery splits on whitespace/commas and reopens individual roots.
+        if not resolved.exists():
+            raise ValueError("Path not found in the bound workspace.")
+        return str(resolved)
     from tools.environments.sandbox_scope import hosted_scope
     return _expand_sandbox_tilde(path, task_id) if path and hosted_scope() is not None else path
 
@@ -173,6 +218,8 @@ def _authoritative_workspace_root(task_id: str = "default") -> str | None:
     ``cd`` never leaks into another); (2) a registered raw-keyed cwd override
     (TUI/Desktop/ACP); (3) a sentinel-free absolute ``$TERMINAL_CWD``.
     """
+    if (root := workspace_root.get()) is not None:
+        return str(root)
     try:
         from tools.terminal_tool import get_session_cwd
 
@@ -310,6 +357,8 @@ def _resolve_base_dir(
     SSH resolves in the remote namespace (callers passing *container_paths* have
     already ruled SSH out).
     """
+    if workspace_root.get() is not None:
+        return _workspace_path(".", task_id)
     if container_paths is None:
         if _terminal_env_type_for_task(task_id) == "ssh":
             return _resolve_ssh_path(".", task_id)
@@ -357,6 +406,8 @@ def _container_default_cwd(task_id: str = "default") -> str | None:
 def _resolve_path_for_task(filepath: str, task_id: str = "default") -> Path | PurePosixPath:
     """Resolve *filepath* against the task's absolute base directory
     (absolute inputs are returned resolved-but-unanchored)."""
+    if workspace_root.get() is not None:
+        return _workspace_path(filepath, task_id)
     if _terminal_env_type_for_task(task_id) == "ssh":
         return _resolve_ssh_path(filepath, task_id)
     container_paths = _uses_container_paths(task_id)
@@ -368,6 +419,8 @@ def _resolve_entry_for_task(filepath: str, task_id: str = "default") -> Path | P
     """``_resolve_path_for_task`` for an operation on the directory entry itself (delete,
     rename): the parent is resolved, but a symlink in the last component is kept, since
     resolving it aims the operation at the file the link points to."""
+    if workspace_root.get() is not None:
+        _workspace_path(filepath, task_id)
     parent, name = split_entry(filepath)
     if name in ("", ".", "..") or (not parent and name.startswith("~")):
         return _resolve_path_for_task(filepath, task_id)
