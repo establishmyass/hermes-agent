@@ -1,7 +1,7 @@
 # Deification — Master Architecture Blueprint (v1)
 
 > **Status:** Approved v1 Baseline  
-> **Role:** Canonical architecture reference for Antigravity (Architect/Integrator) and Codex (Security Implementation & Approval Gate). **Do NOT hand this file to Claude Code** — Claude Code receives only sanitized, self-contained pure-code tickets under `docs/deification/tickets/clean-room/`.  
+> **Role:** Canonical architecture reference for **Antigravity** (Global Planner, Architect & Integrator) and **Codex** (Primary Implementation Workhorse & Adversarial Security Audit Gate; Pi standby backup only; Claude Code retired).  
 > **Origin:** Amputation fork of `hermes-agent` transformed into a hardened, rootless-containerized, team-collaborative VPS agent with a clean-slate Web/PWA frontend, a Go VPS Host Broker, and a hybrid Cordis-style (`deepseek-harness`) plugin kernel.
 
 ---

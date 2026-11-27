@@ -1,29 +1,23 @@
-# Deification — Multi-Agent Pipeline & Milestone Roadmap (v1.1)
+# Deification — Multi-Agent Pipeline & Milestone Roadmap (v1.2)
 
-> **Audience:** Antigravity (Architect/Integrator) & Codex (Security Builder + Approval Gate).  
-> **Privacy Rule:** Do NOT share this file or `01-ARCHITECTURE.md` / `04-SECURITY-AUDIT-GATES.md` with Claude Code. Claude Code operates strictly as an outsourced pure-code contractor fed self-contained, context-stripped technical specs under `docs/deification/tickets/clean-room/`.
+> **Operating Model (Updated):** **Antigravity (`agy`)** is the Global Planner, Architect, Contract Owner, and Integrator. **Codex** is the Primary Implementation Workhorse and Fresh Read-Only Security Audit Gate across all remaining milestones (M1–M4). **Claude Code is retired** (zero further dispatches). **Pi** remains standby backup only.
 
 ---
 
-## 1. Multi-Agent Pipeline Operating Model
+## 1. Pipeline Operating Model
 
-### 1.1 Roles & Strict Information Boundaries
+### 1.1 Roles & Ownership
 
-| Agent | Role | Owns | Information & Privacy Boundary |
-| :--- | :--- | :--- | :--- |
-| **Antigravity (`agy`)** | **Chief Architect & Integrator** | Master blueprint, contracts (`02-CONTRACTS.md`), sanitized Claude Code pure-code tickets, branch integration, cross-layer conflict resolution, milestone sign-off. | Sanitizes every outgoing Claude Code brief; strips all product intent, VPS topology, security doctrine, and operational context. |
-| **Codex** | **Security Engineer, Host/Boundary Builder & Approval Gate** | Implements all security-critical boundaries (`WP-04` rootless container/egress, `WP-05`/`WP-06` Go Host Broker + Tier 2 WebAuthn/TOTP, `WP-08` auth/RBAC middleware, `WP-10`/`WP-11` plugin host & Creator Mode sandbox, `WP-16` hardened VPS deploy) AND runs blocking adversarial security gates (`04-SECURITY-AUDIT-GATES.md`) on every WP before merge. | Full access to architecture, contracts, and security audit gates. For Codex-authored WPs, a fresh adversarial review pass + Antigravity verification serves as the merge gate. |
-| **Claude Code** | **Outsourced Pure-Code Worker** *(Zero Privacy Exposure)* | Pure, self-contained library, refactoring, schema, plugin extraction, and UI component tickets (`WP-01`, `WP-02`, `WP-03`, `WP-07`, `WP-09`, `WP-12`, `WP-13`, `WP-14`, `WP-15`). | **STRICT ZERO-PRIVACY WALL:** Never receives real VPS IPs, domains, keys, user lists, targets, operational use cases, security/host-broker architecture, or pipeline metadata. Works strictly from self-contained pure-code specs + synthetic fixtures. |
-| **Pi** | **Standby Backup Only** | Emergency failover only if Codex or Claude Code is unavailable. Not assigned primary work packages. | Inherits the boundary of whichever role it temporarily covers. |
+| Agent | Role | Owns |
+| :--- | :--- | :--- |
+| **Antigravity (`agy`)** | **Global Planner, Chief Architect & Integrator** | Master blueprint, contracts (`02-CONTRACTS.md`), work-package specifications, worktree dispatch, cross-layer integration & merges onto `deify/main`, final milestone verification. |
+| **Codex** | **Primary Workhorse + Fresh Read-Only Security Gate** | Implements all remaining work packages (`WP-02`..`WP-16`) in real `git worktree`s via `scripts/dispatch_lane.sh codex-build` (full contract & architecture context), and executes fresh `--sandbox read-only` adversarial security audits (`codex-audit`) on every security gate before merge. |
+| **Pi** | **Standby Backup Only** | Emergency overflow/failover only if Codex is unavailable. |
 
 ### 1.2 Standard Work-Package Flow
 
 ```text
-  Pure-Code Lane (Claude Code):
-  [Antigravity] ──(Sanitized Self-Contained Spec)──▶ [Claude Code] ──▶ [Codex Security Audit] ──▶ [Antigravity Merge]
-
-  Security / Boundary Lane (Codex):
-  [Antigravity] ──(Contract + Threat Spec)─────────▶ [Codex Build] ──▶ [Fresh Codex Audit + Agy] ─▶ [Antigravity Merge]
+  [Antigravity Plan & Contract] ──▶ [Codex Build Worktree] ──▶ [Fresh Codex Read-Only Audit] ──▶ [Antigravity Integrate & Merge]
 ```
 
 ### 1.3 Mandatory Sanitization Checklist Before Dispatching Any Ticket to Claude Code
