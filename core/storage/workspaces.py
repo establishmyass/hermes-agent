@@ -13,6 +13,7 @@ import stat
 import tarfile
 import time
 import uuid
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -24,11 +25,60 @@ from .models import (
     WorkspaceRecord,
     WorkspaceRole,
 )
+from .schema import immediate_transaction
 
-_READ_ACTIONS = frozenset({"read_session", "read_files", "search_memory", "list_members"})
-_WRITE_ACTIONS = frozenset({"write_message", "edit_memory", "upload_file"})
-_MANAGE_ACTIONS = frozenset({"manage_workspace", "manage_members"})
-_EXPORT_WIPE_ACTIONS = frozenset({"export_workspace", "wipe_workspace"})
+
+def _active_user_role(conn: sqlite3.Connection, user_id: str) -> Role | None:
+    if not isinstance(user_id, str) or not user_id.strip():
+        return None
+    row = conn.execute(
+        "SELECT role FROM users WHERE id = ? AND disabled_at IS NULL", (user_id,)
+    ).fetchone()
+    return row["role"] if row else None
+
+
+def authorize_workspace_action(
+    conn: sqlite3.Connection, user_id: str, workspace_id: str, action: str, *, allow_wiping_status: bool = False
+) -> bool:
+    if not isinstance(user_id, str) or not user_id.strip():
+        return False
+    row = conn.execute(
+        """SELECT u.role, w.status, w.kind, w.owner_user_id, m.workspace_role
+           FROM workspaces w JOIN users u ON u.id = ? AND u.disabled_at IS NULL
+           LEFT JOIN workspace_members m ON m.workspace_id = w.id AND m.user_id = u.id
+           WHERE w.id = ?""",
+        (user_id, workspace_id),
+    ).fetchone()
+    if row is None:
+        return False
+    if row["status"] != "active" and not (
+        allow_wiping_status and action == "wipe_workspace" and row["status"] == "wiping"
+    ):
+        return False
+    if row["role"] == "owner":
+        return True
+    if action in ("export_workspace", "wipe_workspace"):
+        return row["role"] == "member" and row["kind"] == "personal" and row["owner_user_id"] == user_id
+    membership = row["workspace_role"]
+    if membership is None:
+        return False
+    if action in ("read_session", "read_files", "search_memory", "list_members"):
+        return True
+    if row["role"] != "member":
+        return False
+    if action in ("write_message", "edit_memory", "upload_file"):
+        return membership in ("admin", "editor")
+    return action in ("manage_workspace", "manage_members") and membership == "admin"
+
+
+def require_workspace_action(conn: sqlite3.Connection, user_id: str, workspace_id: str, action: str) -> None:
+    if not authorize_workspace_action(conn, user_id, workspace_id, action):
+        raise PermissionError(f"Unauthorized workspace action: {action}")
+
+
+def require_active_workspace(conn: sqlite3.Connection, workspace_id: str) -> None:
+    if not conn.execute("SELECT 1 FROM workspaces WHERE id=? AND status='active'", (workspace_id,)).fetchone():
+        raise PermissionError("An active workspace is required")
 
 
 def _is_safe_archive_member_name(name: str) -> bool:
@@ -44,14 +94,6 @@ class WorkspaceRepository:
     def __init__(self, conn: sqlite3.Connection, data_root: Path | str):
         self.conn = conn
         self.data_root = Path(data_root)
-
-    def _get_active_user_role(self, user_id: str) -> Optional[Role]:
-        cursor = self.conn.cursor()
-        cursor.execute("SELECT role, disabled_at FROM users WHERE id = ?", (user_id,))
-        row = cursor.fetchone()
-        if row is None or row["disabled_at"] is not None:
-            return None
-        return row["role"]  # type: ignore
 
     def _require_active_workspace(self, workspace_id: str) -> WorkspaceRecord:
         ws = self.get_workspace(workspace_id)
@@ -69,53 +111,52 @@ class WorkspaceRepository:
         owner_user_id: str,
         default_model_group: str = "main",
     ) -> WorkspaceRecord:
-        if self._get_active_user_role(owner_user_id) is None:
-            raise PermissionError(f"Owner user missing or disabled: {owner_user_id}")
-
+        """Create a workspace for its authenticated creator, owner_user_id."""
         workspace_id = str(uuid.uuid4())
         created_at = time.time()
-
         workspace_dir = self.data_root / "workspaces" / workspace_id
-        files_dir = workspace_dir / "files"
-        browser_dir = workspace_dir / "browser"
-
-        workspace_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
-        files_dir.mkdir(mode=0o700, exist_ok=False)
-        browser_dir.mkdir(mode=0o700, exist_ok=False)
-
         root_path = str(workspace_dir)
-        browser_profile_path = str(browser_dir)
+        browser_profile_path = str(workspace_dir / "browser")
         memory_namespace = f"ws_{workspace_id}"
 
-        cursor = self.conn.cursor()
-        cursor.execute(
-            """
-            INSERT INTO workspaces (
-                id, slug, name, kind, owner_user_id, root_path,
-                browser_profile_path, memory_namespace, default_model_group, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                workspace_id,
-                slug,
-                name,
-                kind,
-                owner_user_id,
-                root_path,
-                browser_profile_path,
-                memory_namespace,
-                default_model_group,
-                created_at,
-            ),
-        )
-        cursor.execute(
-            """
-            INSERT INTO workspace_members (workspace_id, user_id, workspace_role, added_at)
-            VALUES (?, ?, ?, ?)
-            """,
-            (workspace_id, owner_user_id, "admin", created_at),
-        )
-        self.conn.commit()
+        with ExitStack() as cleanup:
+            with immediate_transaction(self.conn):
+                role = _active_user_role(self.conn, owner_user_id)
+                if role != "owner" and not (role == "member" and kind == "personal"):
+                    raise PermissionError("User cannot create this kind of workspace")
+                cursor = self.conn.cursor()
+                cursor.execute(
+                    """
+                    INSERT INTO workspaces (
+                        id, slug, name, kind, owner_user_id, root_path,
+                        browser_profile_path, memory_namespace, default_model_group, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        workspace_id,
+                        slug,
+                        name,
+                        kind,
+                        owner_user_id,
+                        root_path,
+                        browser_profile_path,
+                        memory_namespace,
+                        default_model_group,
+                        created_at,
+                    ),
+                )
+                cursor.execute(
+                    """
+                    INSERT INTO workspace_members (workspace_id, user_id, workspace_role, added_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (workspace_id, owner_user_id, "admin", created_at),
+                )
+                workspace_dir.mkdir(parents=True, mode=0o700)
+                cleanup.callback(shutil.rmtree, workspace_dir)
+                (workspace_dir / "files").mkdir(mode=0o700)
+                (workspace_dir / "browser").mkdir(mode=0o700)
+            cleanup.pop_all()
 
         return WorkspaceRecord(
             id=workspace_id,
@@ -151,7 +192,7 @@ class WorkspaceRepository:
         )
 
     def list_user_workspaces(self, user_id: str) -> list[WorkspaceRecord]:
-        role = self._get_active_user_role(user_id)
+        role = _active_user_role(self.conn, user_id)
         if role is None:
             return []
 
@@ -188,21 +229,23 @@ class WorkspaceRepository:
         workspace_id: str,
         user_id: str,
         workspace_role: WorkspaceRole,
+        *,
+        actor_user_id: str,
     ) -> WorkspaceMemberRecord:
-        self._require_active_workspace(workspace_id)
-        if self._get_active_user_role(user_id) is None:
-            raise PermissionError(f"User missing or disabled: {user_id}")
+        with immediate_transaction(self.conn):
+            require_workspace_action(self.conn, actor_user_id, workspace_id, "manage_members")
+            if _active_user_role(self.conn, user_id) is None:
+                raise PermissionError(f"User missing or disabled: {user_id}")
 
-        added_at = time.time()
-        cursor = self.conn.cursor()
-        cursor.execute(
-            """
-            INSERT INTO workspace_members (workspace_id, user_id, workspace_role, added_at)
-            VALUES (?, ?, ?, ?)
-            """,
-            (workspace_id, user_id, workspace_role, added_at),
-        )
-        self.conn.commit()
+            added_at = time.time()
+            cursor = self.conn.cursor()
+            cursor.execute(
+                """
+                INSERT INTO workspace_members (workspace_id, user_id, workspace_role, added_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (workspace_id, user_id, workspace_role, added_at),
+            )
         return WorkspaceMemberRecord(
             workspace_id=workspace_id,
             user_id=user_id,
@@ -234,29 +277,9 @@ class WorkspaceRepository:
         *,
         allow_wiping_status: bool = False,
     ) -> bool:
-        del global_role  # Always authoritative from DB
-        db_role = self._get_active_user_role(user_id)
-        if db_role is None:
-            return False
-
-        cursor = self.conn.cursor()
-        cursor.execute(
-            "SELECT kind, owner_user_id, status FROM workspaces WHERE id = ?",
-            (workspace_id,),
+        return authorize_workspace_action(
+            self.conn, user_id, workspace_id, "wipe_workspace", allow_wiping_status=allow_wiping_status
         )
-        ws_row = cursor.fetchone()
-        if ws_row is None:
-            return False
-        allowed_statuses = ("active", "wiping") if allow_wiping_status else ("active",)
-        if ws_row["status"] not in allowed_statuses:
-            return False
-
-        if db_role == "owner":
-            return True
-        if db_role == "viewer":
-            return False
-        # Member may export/wipe ONLY their own personal workspace
-        return ws_row["kind"] == "personal" and ws_row["owner_user_id"] == user_id
 
     def authorize_workspace_action(
         self,
@@ -265,40 +288,7 @@ class WorkspaceRepository:
         workspace_id: str = "",
         action: str = "",
     ) -> bool:
-        del global_role  # Always authoritative from DB
-        db_role = self._get_active_user_role(user_id)
-        if db_role is None:
-            return False
-
-        cursor = self.conn.cursor()
-        cursor.execute("SELECT status FROM workspaces WHERE id = ?", (workspace_id,))
-        ws_row = cursor.fetchone()
-        if ws_row is None or ws_row["status"] != "active":
-            return False
-
-        if db_role == "owner":
-            return True
-
-        # Export & wipe always use the single canonical ownership rule
-        if action in _EXPORT_WIPE_ACTIONS:
-            return self.can_export_or_wipe_workspace(user_id, workspace_id)
-
-        # All non-owners MUST hold workspace membership before any read/write/manage grant
-        ws_role = self.get_workspace_role(workspace_id, user_id)
-        if ws_role is None:
-            return False
-
-        # Global viewers are strictly read-only on workspaces they belong to
-        if db_role == "viewer":
-            return action in _READ_ACTIONS
-
-        if action in _READ_ACTIONS:
-            return True
-        if action in _WRITE_ACTIONS:
-            return ws_role in ("editor", "admin")
-        if action in _MANAGE_ACTIONS:
-            return ws_role == "admin"
-        return False
+        return authorize_workspace_action(self.conn, user_id, workspace_id, action)
 
     def _open_trusted_files_dir_fd(self, workspace: WorkspaceRecord) -> int:
         """Open workspace/files anchored via O_NOFOLLOW directory descriptors."""
@@ -314,9 +304,13 @@ class WorkspaceRepository:
         workspace: WorkspaceRecord,
         rel_path: str,
         *,
+        actor_user_id: str,
         flags: int = os.O_RDONLY,
     ) -> int:
         """Open a regular file strictly inside workspace/files using O_NOFOLLOW segment walking."""
+        write_flags = os.O_ACCMODE | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+        action = "upload_file" if flags & write_flags else "read_files"
+        require_workspace_action(self.conn, actor_user_id, workspace.id, action)
         fresh = self._require_active_workspace(workspace.id)
         if not rel_path or "\x00" in rel_path or rel_path.startswith("/"):
             raise PermissionError("Invalid relative workspace path")
@@ -330,7 +324,7 @@ class WorkspaceRepository:
                 next_fd = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=cur_fd)
                 os.close(cur_fd)
                 cur_fd = next_fd
-            file_fd = os.open(parts[-1], flags | os.O_NOFOLLOW, dir_fd=cur_fd)
+            file_fd = os.open(parts[-1], flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=cur_fd)
             try:
                 st = os.fstat(file_fd)
                 if not stat.S_ISREG(st.st_mode):
@@ -342,12 +336,27 @@ class WorkspaceRepository:
         finally:
             os.close(cur_fd)
 
+    def read_workspace_file(self, workspace: WorkspaceRecord, rel_path: str, *, actor_user_id: str) -> bytes:
+        fd = self.open_workspace_file_fd(workspace, rel_path, actor_user_id=actor_user_id)
+        with os.fdopen(fd, "rb") as file:
+            return file.read()
+
+    def write_workspace_file(
+        self, workspace: WorkspaceRecord, rel_path: str, data: bytes, *, actor_user_id: str
+    ) -> None:
+        fd = self.open_workspace_file_fd(
+            workspace, rel_path, flags=os.O_WRONLY | os.O_CREAT, actor_user_id=actor_user_id
+        )
+        with os.fdopen(fd, "wb") as file:
+            file.truncate(0)
+            file.write(data)
+
     def resolve_workspace_path(
         self,
         workspace: WorkspaceRecord,
         rel_path: str,
     ) -> Path:
-        """Validate and resolve a path strictly inside an active, non-symlink workspace/files root."""
+        """Validation only. Use read_workspace_file or write_workspace_file for descriptor-anchored I/O."""
         if "\x00" in rel_path:
             raise ValueError("Path contains NUL byte")
         fresh = self._require_active_workspace(workspace.id)
@@ -394,13 +403,13 @@ class WorkspaceRepository:
         dest_tar_gz: str | Path,
         signing_key: bytes,
         *,
-        actor_user_id: Optional[str] = None,
+        actor_user_id: str,
     ) -> None:
         """Export an active workspace into an integrity-checked, HMAC-signed .tar.gz archive."""
         if not isinstance(signing_key, (bytes, bytearray)) or len(signing_key) == 0:
             raise ValueError("Non-empty signing_key is required for workspace export")
 
-        if actor_user_id is not None and not self.can_export_or_wipe_workspace(actor_user_id, workspace_id):
+        if not self.can_export_or_wipe_workspace(actor_user_id, workspace_id):
             raise PermissionError(f"User {actor_user_id} is not authorized to export workspace {workspace_id}")
 
         workspace = self._require_active_workspace(workspace_id)
@@ -463,7 +472,8 @@ class WorkspaceRepository:
     ) -> None:
         """Traverse directory anchored to dir_fd using O_NOFOLLOW; archive verified regular files only."""
         for name in sorted(os.listdir(dir_fd)):
-            if name in (".", "..") or "/" in name or "\x00" in name:
+            arcname = f"{prefix}/{name}"
+            if not _is_safe_archive_member_name(arcname):
                 continue
             try:
                 lst = os.lstat(name, dir_fd=dir_fd)
@@ -472,7 +482,6 @@ class WorkspaceRepository:
             if stat.S_ISLNK(lst.st_mode):
                 continue
 
-            arcname = f"{prefix}/{name}"
             if stat.S_ISDIR(lst.st_mode):
                 try:
                     sub_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=dir_fd)
@@ -667,44 +676,17 @@ class WorkspaceRepository:
     def wipe_workspace(
         self,
         workspace_id: str,
-        actor_user_id: Optional[str] = None,
+        actor_user_id: str,
         cleanup_hook: Optional[Callable[[str], None]] = None,
     ) -> None:
-        """Retryable, fail-closed workspace wipe: active -> wiping -> cleanup -> DB purge + audit -> wiped."""
-        if actor_user_id is not None and not self.can_export_or_wipe_workspace(
-            actor_user_id, workspace_id, allow_wiping_status=True
-        ):
-            raise PermissionError(f"User {actor_user_id} is not authorized to wipe workspace {workspace_id}")
+        """Seal the workspace, purge files and database pages, then record completion."""
+        with immediate_transaction(self.conn):
+            if not self.can_export_or_wipe_workspace(actor_user_id, workspace_id, allow_wiping_status=True):
+                raise PermissionError("Unauthorized workspace wipe")
+            workspace = self.get_workspace(workspace_id)
+            self.conn.execute("UPDATE workspaces SET status = 'wiping' WHERE id = ?", (workspace_id,))
 
-        workspace = self.get_workspace(workspace_id)
-        if workspace is None:
-            raise FileNotFoundError(f"Workspace not found: {workspace_id}")
-        if workspace.status not in ("active", "wiping"):
-            raise PermissionError(f"Cannot wipe workspace {workspace_id} in status={workspace.status}")
-
-        # Phase 1: Atomically transition active -> wiping so all new writes fail immediately
-        cursor = self.conn.cursor()
-        try:
-            cursor.execute("BEGIN IMMEDIATE")
-            cursor.execute("SELECT status FROM workspaces WHERE id = ?", (workspace_id,))
-            row = cursor.fetchone()
-            if row is None:
-                cursor.execute("ROLLBACK")
-                raise FileNotFoundError(f"Workspace not found: {workspace_id}")
-            if row["status"] not in ("active", "wiping"):
-                cursor.execute("ROLLBACK")
-                raise PermissionError(f"Cannot wipe workspace {workspace_id} in status={row['status']}")
-            if row["status"] == "active":
-                cursor.execute("UPDATE workspaces SET status = 'wiping' WHERE id = ?", (workspace_id,))
-            cursor.execute("COMMIT")
-        except Exception:
-            try:
-                cursor.execute("ROLLBACK")
-            except sqlite3.Error:
-                pass
-            raise
-
-        # Phase 2: External resource & filesystem cleanup (errors propagate; workspace stays 'wiping' for safe retry)
+        # Cleanup errors leave the workspace sealed for retry.
         if cleanup_hook is not None:
             cleanup_hook(workspace_id)
 
@@ -715,16 +697,24 @@ class WorkspaceRepository:
             else:
                 shutil.rmtree(workspace_dir)
 
-        # Phase 3: Atomically purge DB rows (firing FTS5 delete triggers), mark wiped, and record attributed audit
-        try:
-            cursor.execute("BEGIN IMMEDIATE")
-            cursor.execute("DELETE FROM messages WHERE workspace_id = ?", (workspace_id,))
-            cursor.execute("DELETE FROM workspace_memory WHERE workspace_id = ?", (workspace_id,))
-            cursor.execute("DELETE FROM sessions WHERE workspace_id = ?", (workspace_id,))
-            cursor.execute("DELETE FROM usage_ledger WHERE workspace_id = ?", (workspace_id,))
-            cursor.execute("DELETE FROM workspace_members WHERE workspace_id = ?", (workspace_id,))
-            cursor.execute("UPDATE workspaces SET status = 'wiped' WHERE id = ?", (workspace_id,))
+        with immediate_transaction(self.conn):
+            for table in ("messages", "workspace_memory", "sessions", "usage_ledger", "workspace_members"):
+                self.conn.execute(f"DELETE FROM {table} WHERE workspace_id = ?", (workspace_id,))
 
+        with self.conn:
+            self.conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('optimize')")
+            self.conn.execute("PRAGMA incremental_vacuum").fetchall()
+        busy, _, _ = self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        if busy:
+            raise sqlite3.OperationalError("WAL checkpoint is busy. Retry the workspace wipe.")
+
+        # Publish completion only after old pages have been erased, including on a retry.
+        with immediate_transaction(self.conn):
+            cursor = self.conn.execute(
+                "UPDATE workspaces SET status = 'wiped' WHERE id = ? AND status = 'wiping'", (workspace_id,)
+            )
+            if cursor.rowcount == 0:
+                return
             audit_id = str(uuid.uuid4())
             now = time.time()
             cursor.execute(
@@ -746,57 +736,42 @@ class WorkspaceRepository:
                     now,
                 ),
             )
-            cursor.execute("COMMIT")
-        except Exception:
-            try:
-                cursor.execute("ROLLBACK")
-            except sqlite3.Error:
-                pass
-            raise
-
-        # Phase 4: Reclaim freed SQLite pages
-        cursor.execute("PRAGMA incremental_vacuum")
-        self.conn.commit()
 
     def set_memory(
         self,
         workspace_id: str,
         key: str,
         content: str,
-        updated_by_user_id: Optional[str] = None,
+        actor_user_id: str,
     ) -> WorkspaceMemoryEntry:
-        self._require_active_workspace(workspace_id)
-        if updated_by_user_id is not None and not self.authorize_workspace_action(
-            updated_by_user_id, workspace_id=workspace_id, action="edit_memory"
-        ):
-            raise PermissionError(f"User {updated_by_user_id} cannot edit memory in workspace {workspace_id}")
-
-        entry_id = str(uuid.uuid4())
-        now = time.time()
-        cursor = self.conn.cursor()
-        cursor.execute(
-            """
-            INSERT INTO workspace_memory (
-                id, workspace_id, key, content, updated_by_user_id, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(workspace_id, key) DO UPDATE SET
-                content = excluded.content,
-                updated_by_user_id = excluded.updated_by_user_id,
-                updated_at = excluded.updated_at
-            """,
-            (entry_id, workspace_id, key, content, updated_by_user_id, now),
-        )
-        self.conn.commit()
+        with immediate_transaction(self.conn):
+            require_workspace_action(self.conn, actor_user_id, workspace_id, "edit_memory")
+            entry_id = str(uuid.uuid4())
+            now = time.time()
+            cursor = self.conn.cursor()
+            cursor.execute(
+                """
+                INSERT INTO workspace_memory (
+                    id, workspace_id, key, content, updated_by_user_id, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(workspace_id, key) DO UPDATE SET
+                    content = excluded.content,
+                    updated_by_user_id = excluded.updated_by_user_id,
+                    updated_at = excluded.updated_at
+                """,
+                (entry_id, workspace_id, key, content, actor_user_id, now),
+            )
         return WorkspaceMemoryEntry(
             id=entry_id,
             workspace_id=workspace_id,
             key=key,
             content=content,
-            updated_by_user_id=updated_by_user_id,
+            updated_by_user_id=actor_user_id,
             updated_at=now,
         )
 
-    def get_memory(self, workspace_id: str, key: str) -> Optional[WorkspaceMemoryEntry]:
+    def get_memory(self, workspace_id: str, key: str, *, actor_user_id: str) -> Optional[WorkspaceMemoryEntry]:
+        require_workspace_action(self.conn, actor_user_id, workspace_id, "search_memory")
         cursor = self.conn.cursor()
         cursor.execute(
             "SELECT * FROM workspace_memory WHERE workspace_id = ? AND key = ?",
@@ -814,7 +789,8 @@ class WorkspaceRepository:
             updated_at=row["updated_at"],
         )
 
-    def list_memory(self, workspace_id: str) -> dict[str, str]:
+    def list_memory(self, workspace_id: str, *, actor_user_id: str) -> dict[str, str]:
+        require_workspace_action(self.conn, actor_user_id, workspace_id, "search_memory")
         cursor = self.conn.cursor()
         cursor.execute(
             "SELECT key, content FROM workspace_memory WHERE workspace_id = ? ORDER BY updated_at DESC",
@@ -822,12 +798,12 @@ class WorkspaceRepository:
         )
         return {row["key"]: row["content"] for row in cursor.fetchall()}
 
-    def delete_memory(self, workspace_id: str, key: str) -> bool:
-        self._require_active_workspace(workspace_id)
-        cursor = self.conn.cursor()
-        cursor.execute(
-            "DELETE FROM workspace_memory WHERE workspace_id = ? AND key = ?",
-            (workspace_id, key),
-        )
-        self.conn.commit()
+    def delete_memory(self, workspace_id: str, key: str, *, actor_user_id: str) -> bool:
+        with immediate_transaction(self.conn):
+            require_workspace_action(self.conn, actor_user_id, workspace_id, "edit_memory")
+            cursor = self.conn.cursor()
+            cursor.execute(
+                "DELETE FROM workspace_memory WHERE workspace_id = ? AND key = ?",
+                (workspace_id, key),
+            )
         return cursor.rowcount > 0

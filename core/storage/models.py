@@ -16,7 +16,7 @@ WorkspaceKind = Literal["personal", "team", "engagement"]
 WorkspaceRole = Literal["admin", "editor", "viewer"]
 SessionMode = Literal["solo", "team_room"]
 TriggerMode = Literal["always", "mention"]
-MessageRole = Literal["user", "assistant"]
+MessageRole = Literal["user", "assistant", "system"]
 AuditDecision = Literal["allow", "deny", "log"]
 
 

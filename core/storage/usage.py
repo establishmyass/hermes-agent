@@ -8,6 +8,8 @@ import uuid
 from typing import Optional
 
 from .models import UsageEntry
+from .schema import immediate_transaction
+from .workspaces import require_active_workspace, require_workspace_action
 
 
 def _require_workspace_id(workspace_id: Optional[str]) -> str:
@@ -41,53 +43,45 @@ class UsageRepository:
         ws_id = _require_workspace_id(workspace_id)
         cursor = self.conn.cursor()
 
-        cursor.execute("SELECT status FROM workspaces WHERE id = ?", (ws_id,))
-        ws_row = cursor.fetchone()
-        if ws_row is None or ws_row["status"] != "active":
-            raise PermissionError(f"Cannot record usage on non-active workspace: {ws_id}")
+        with immediate_transaction(self.conn):
+            if actor_user_id is None:
+                require_active_workspace(self.conn, ws_id)
+            else:
+                require_workspace_action(self.conn, actor_user_id, ws_id, "write_message")
+            if session_id is not None and not cursor.execute(
+                "SELECT id FROM sessions WHERE id = ? AND workspace_id = ?", (session_id, ws_id)
+            ).fetchone():
+                raise PermissionError("Session unavailable in this workspace")
 
-        if session_id is not None:
-            cursor.execute("SELECT workspace_id FROM sessions WHERE id = ?", (session_id,))
-            s_row = cursor.fetchone()
-            if s_row is None or s_row["workspace_id"] != ws_id:
-                raise PermissionError(f"Session {session_id} does not belong to workspace {ws_id}")
-
-        if actor_user_id is not None:
-            cursor.execute("SELECT disabled_at FROM users WHERE id = ?", (actor_user_id,))
-            u_row = cursor.fetchone()
-            if u_row is None or u_row["disabled_at"] is not None:
-                raise PermissionError(f"Actor user missing or disabled: {actor_user_id}")
-
-        entry_id = str(uuid.uuid4())
-        now = time.time()
-        cursor.execute(
-            """
-            INSERT INTO usage_ledger (
-                id, session_id, workspace_id, actor_user_id, provider_id,
-                model, wire_style, task, input_tokens, output_tokens,
-                cache_read_tokens, cache_write_tokens, reasoning_tokens,
-                estimated_cost_usd, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                entry_id,
-                session_id,
-                ws_id,
-                actor_user_id,
-                provider_id,
-                model,
-                wire_style,
-                task,
-                input_tokens,
-                output_tokens,
-                cache_read_tokens,
-                cache_write_tokens,
-                reasoning_tokens,
-                estimated_cost_usd,
-                now,
-            ),
-        )
-        self.conn.commit()
+            entry_id = str(uuid.uuid4())
+            now = time.time()
+            cursor.execute(
+                """
+                INSERT INTO usage_ledger (
+                    id, session_id, workspace_id, actor_user_id, provider_id,
+                    model, wire_style, task, input_tokens, output_tokens,
+                    cache_read_tokens, cache_write_tokens, reasoning_tokens,
+                    estimated_cost_usd, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    entry_id,
+                    session_id,
+                    ws_id,
+                    actor_user_id,
+                    provider_id,
+                    model,
+                    wire_style,
+                    task,
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens,
+                    cache_write_tokens,
+                    reasoning_tokens,
+                    estimated_cost_usd,
+                    now,
+                ),
+            )
         return UsageEntry(
             id=entry_id,
             session_id=session_id,
@@ -106,27 +100,11 @@ class UsageRepository:
             created_at=now,
         )
 
-    def get_total_tokens_by_user(self, user_id: str) -> int:
-        cursor = self.conn.cursor()
-        cursor.execute(
-            """
-            SELECT COALESCE(SUM(input_tokens + output_tokens + reasoning_tokens), 0) AS total
-            FROM usage_ledger
-            WHERE actor_user_id = ?
-            """,
-            (user_id,),
-        )
-        row = cursor.fetchone()
-        return row["total"] if row else 0
+    def get_total_tokens_by_user(self, user_id: str, *, caller_user_id: str) -> int:
+        return self._user_usage(user_id, caller_user_id)["total_tokens"]
 
-    def get_total_cost_by_user(self, user_id: str) -> float:
-        cursor = self.conn.cursor()
-        cursor.execute(
-            "SELECT COALESCE(SUM(estimated_cost_usd), 0.0) AS total FROM usage_ledger WHERE actor_user_id = ?",
-            (user_id,),
-        )
-        row = cursor.fetchone()
-        return row["total"] if row else 0.0
+    def get_total_cost_by_user(self, user_id: str, *, caller_user_id: str) -> float:
+        return self._user_usage(user_id, caller_user_id)["total_cost_usd"]
 
     def get_total_tokens_by_workspace(self, workspace_id: str) -> int:
         ws_id = _require_workspace_id(workspace_id)
@@ -226,11 +204,23 @@ class UsageRepository:
             "total_cost_usd": row["total_cost"] if row else 0.0,
         }
 
-    def get_usage_summary_by_user(self, user_id: str) -> dict[str, int | float]:
-        return {
-            "total_tokens": self.get_total_tokens_by_user(user_id),
-            "total_cost_usd": self.get_total_cost_by_user(user_id),
-        }
+    def _user_usage(self, user_id: str, caller_user_id: str) -> sqlite3.Row:
+        if not isinstance(caller_user_id, str) or not caller_user_id.strip():
+            raise PermissionError("An authenticated caller is required")
+        row = self.conn.execute(
+            """SELECT COALESCE(SUM(input_tokens + output_tokens + reasoning_tokens), 0) AS total_tokens,
+                      COALESCE(SUM(estimated_cost_usd), 0.0) AS total_cost_usd
+               FROM users u LEFT JOIN usage_ledger l ON l.actor_user_id = ?
+               WHERE u.id = ? AND u.disabled_at IS NULL AND (u.id = ? OR u.role = 'owner')
+               GROUP BY u.id""",
+            (user_id, caller_user_id, user_id),
+        ).fetchone()
+        if row is None:
+            raise PermissionError("User usage requires self or an active owner")
+        return row
+
+    def get_usage_summary_by_user(self, user_id: str, *, caller_user_id: str) -> dict[str, int | float]:
+        return dict(self._user_usage(user_id, caller_user_id))
 
     def get_usage_summary_by_workspace(self, workspace_id: str) -> dict[str, int | float]:
         return {
@@ -243,10 +233,11 @@ class UsageRepository:
         user_id: str,
         token_budget: Optional[int] = None,
         usd_budget: Optional[float] = None,
+        *,
+        caller_user_id: str,
     ) -> dict[str, bool]:
-        total_tokens = self.get_total_tokens_by_user(user_id)
-        total_cost = self.get_total_cost_by_user(user_id)
+        summary = self.get_usage_summary_by_user(user_id, caller_user_id=caller_user_id)
         return {
-            "tokens_exceeded": token_budget is not None and total_tokens > token_budget,
-            "cost_exceeded": usd_budget is not None and total_cost > usd_budget,
+            "tokens_exceeded": token_budget is not None and summary["total_tokens"] > token_budget,
+            "cost_exceeded": usd_budget is not None and summary["total_cost_usd"] > usd_budget,
         }

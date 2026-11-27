@@ -22,11 +22,13 @@ import pytest
 import hmac
 import hashlib
 import shutil
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from core.storage import (
     initialize_database,
+    setup_connection,
     UserRepository,
     WorkspaceRepository,
     SessionRepository,
@@ -101,7 +103,7 @@ class TestFix1UserDBLookupAndWorkspaceStatus:
             kind="team",
             owner_user_id=owner.id,
         )
-        workspaces_repo.add_workspace_member(ws.id, disabled_user.id, "editor")
+        workspaces_repo.add_workspace_member(ws.id, disabled_user.id, "editor", actor_user_id=owner.id)
         users_repo.disable_user(disabled_user.id)
 
         # Disabled user should be rejected and hidden from workspace listing
@@ -156,7 +158,7 @@ class TestFix1UserDBLookupAndWorkspaceStatus:
             kind="team",
             owner_user_id=owner.id,
         )
-        workspaces_repo.add_workspace_member(ws.id, viewer_user.id, "admin")
+        workspaces_repo.add_workspace_member(ws.id, viewer_user.id, "admin", actor_user_id=owner.id)
 
         # Viewer can read even with admin role
         assert workspaces_repo.authorize_workspace_action(
@@ -182,7 +184,7 @@ class TestFix1UserDBLookupAndWorkspaceStatus:
             kind="team",
             owner_user_id=owner.id,
         )
-        workspaces_repo.add_workspace_member(ws.id, user.id, "editor")
+        workspaces_repo.add_workspace_member(ws.id, user.id, "editor", actor_user_id=owner.id)
 
         # Call with global_role=None; should look up from DB
         assert workspaces_repo.authorize_workspace_action(
@@ -203,9 +205,9 @@ class TestFix2StrictOwnershipRules:
         other_user = users_repo.create_user("other", "Other", "member")
 
         ws = workspaces_repo.create_workspace(
-            slug="team-ws",
-            name="Team",
-            kind="team",
+            slug="other-personal",
+            name="Other",
+            kind="personal",
             owner_user_id=other_user.id,
         )
 
@@ -232,7 +234,7 @@ class TestFix2StrictOwnershipRules:
             kind="team",
             owner_user_id=owner.id,
         )
-        workspaces_repo.add_workspace_member(team_ws.id, member.id, "admin")
+        workspaces_repo.add_workspace_member(team_ws.id, member.id, "admin", actor_user_id=owner.id)
 
         # Member can export personal
         assert workspaces_repo.can_export_or_wipe_workspace(
@@ -255,7 +257,7 @@ class TestFix2StrictOwnershipRules:
             kind="team",
             owner_user_id=owner.id,
         )
-        workspaces_repo.add_workspace_member(team_ws.id, admin.id, "admin")
+        workspaces_repo.add_workspace_member(team_ws.id, admin.id, "admin", actor_user_id=owner.id)
 
         # Admin cannot wipe team workspace
         assert not workspaces_repo.can_export_or_wipe_workspace(
@@ -512,7 +514,7 @@ class TestFix4PathSafetyAndSecureExport:
         # Export with signing key
         export_path = Path(ws.root_path).parent / "export.tar.gz"
         signing_key = b"test-key-12345"
-        workspaces_repo.export_workspace(ws.id, export_path, signing_key=signing_key)
+        workspaces_repo.export_workspace(ws.id, export_path, signing_key=signing_key, actor_user_id=user.id)
 
         # Verify archive contains checksums.json and signature.json
         with tarfile.open(export_path, "r:gz") as tar:
@@ -744,7 +746,7 @@ class TestFix6AtomicWipeAndImmutableAudit:
             owner_user_id=user.id,
         )
 
-        workspaces_repo.wipe_workspace(ws.id)
+        workspaces_repo.wipe_workspace(ws.id, actor_user_id=user.id)
 
         # create_session should fail
         with pytest.raises(PermissionError):
@@ -917,6 +919,7 @@ class TestFix7RaceFreeLockAndAtomicSequence:
             workspace_id=ws.id,
             role="assistant",
             actor_user_id=None,
+            trusted_system=True,
             content_json='{"text":"2"}',
             content_text="2",
         )
@@ -976,13 +979,14 @@ class TestFix8CompleteExportWithSignatures:
             workspace_id=ws.id,
             role="assistant",
             actor_user_id=None,
+            trusted_system=True,
             content_json='{"text":"hi there"}',
             content_text="hi there",
         )
 
         export_path = Path(ws.root_path).parent / "export.tar.gz"
         signing_key = b"test-signing-key"
-        workspaces_repo.export_workspace(ws.id, export_path, signing_key=signing_key)
+        workspaces_repo.export_workspace(ws.id, export_path, signing_key=signing_key, actor_user_id=user.id)
 
         # Verify sessions.json includes messages
         with tarfile.open(export_path, "r:gz") as tar:
@@ -1007,7 +1011,7 @@ class TestFix8CompleteExportWithSignatures:
 
         export_path = Path(ws.root_path).parent / "export.tar.gz"
         signing_key = b"verify-signing-key"
-        workspaces_repo.export_workspace(ws.id, export_path, signing_key=signing_key)
+        workspaces_repo.export_workspace(ws.id, export_path, signing_key=signing_key, actor_user_id=user.id)
 
         # Verify should pass
         assert workspaces_repo.verify_workspace_export(export_path, signing_key=signing_key)
@@ -1035,7 +1039,7 @@ class TestFix8CompleteExportWithSignatures:
 
         export_path = Path(ws.root_path).parent / "export.tar.gz"
         signing_key = b"secret-key-12345"
-        workspaces_repo.export_workspace(ws.id, export_path, signing_key=signing_key)
+        workspaces_repo.export_workspace(ws.id, export_path, signing_key=signing_key, actor_user_id=user.id)
 
         # Verify with correct key
         assert workspaces_repo.verify_workspace_export(export_path, signing_key=signing_key)
@@ -1066,15 +1070,14 @@ class TestGRBAC1Round2AdversarialRegressions:
         assert not workspaces_repo.authorize_workspace_action(demoted.id, "owner", ws.id, "read_session")
         assert not workspaces_repo.can_export_or_wipe_workspace(demoted.id, ws.id, global_role="owner")
 
-    def test_unified_export_wipe_rules_reject_team_admin_member_and_viewer_owner(
+    def test_unified_export_wipe_rules_reject_team_admin_member(
         self, users_repo, workspaces_repo
     ):
         owner = users_repo.create_user("o2", "Owner", "owner")
         member = users_repo.create_user("m2", "Member", "member")
-        viewer = users_repo.create_user("v2", "Viewer", "viewer")
 
         team_ws = workspaces_repo.create_workspace("team-ws", "Team", "team", owner.id)
-        workspaces_repo.add_workspace_member(team_ws.id, member.id, "admin")
+        workspaces_repo.add_workspace_member(team_ws.id, member.id, "admin", actor_user_id=owner.id)
         # Both helpers MUST agree: member admin cannot wipe/export a team workspace
         assert not workspaces_repo.authorize_workspace_action(member.id, None, team_ws.id, "wipe_workspace")
         assert not workspaces_repo.authorize_workspace_action(member.id, None, team_ws.id, "export_workspace")
@@ -1084,10 +1087,24 @@ class TestGRBAC1Round2AdversarialRegressions:
         with pytest.raises(PermissionError):
             workspaces_repo.export_workspace(team_ws.id, Path(team_ws.root_path).parent / "x.tar.gz", b"k", actor_user_id=member.id)
 
-        # Viewer owning personal workspace still CANNOT wipe/export
-        v_ws = workspaces_repo.create_workspace("v-pers", "VPers", "personal", viewer.id)
-        assert not workspaces_repo.can_export_or_wipe_workspace(viewer.id, v_ws.id)
-        assert not workspaces_repo.authorize_workspace_action(viewer.id, None, v_ws.id, "wipe_workspace")
+    def test_viewer_cannot_create_personal_workspace(self, users_repo, workspaces_repo, temp_data_root):
+        viewer = users_repo.create_user("viewer", "Viewer", "viewer")
+        with pytest.raises(PermissionError):
+            workspaces_repo.create_workspace("v-pers", "VPers", "personal", viewer.id)
+        assert not (temp_data_root / "workspaces").exists()
+
+    def test_demoted_personal_workspace_creator_loses_export_and_wipe(
+        self, users_repo, workspaces_repo, temp_db, tmp_path
+    ):
+        creator = users_repo.create_user("creator", "Creator", "member")
+        ws = workspaces_repo.create_workspace("own", "Own", "personal", creator.id)
+        assert workspaces_repo.can_export_or_wipe_workspace(creator.id, ws.id)
+        with temp_db:
+            temp_db.execute("UPDATE users SET role = 'viewer' WHERE id = ?", (creator.id,))
+        with pytest.raises(PermissionError):
+            workspaces_repo.export_workspace(ws.id, tmp_path / "export.tgz", b"k", actor_user_id=creator.id)
+        with pytest.raises(PermissionError):
+            workspaces_repo.wipe_workspace(ws.id, actor_user_id=creator.id)
 
     def test_fts5_integrity_and_erasure_on_wipe_preserves_other_workspace(
         self, users_repo, workspaces_repo, sessions_repo, temp_db
@@ -1172,7 +1189,7 @@ class TestGRBAC1Round2AdversarialRegressions:
         # Workspace stays in 'wiping' and rejects new writes while retryable
         assert workspaces_repo.get_workspace(ws.id).status == "wiping"
         with pytest.raises(PermissionError):
-            workspaces_repo.set_memory(ws.id, "k", "v", updated_by_user_id=owner.id)
+            workspaces_repo.set_memory(ws.id, "k", "v", actor_user_id=owner.id)
         with pytest.raises(PermissionError):
             usage_repo.record_usage(ws.id, "p", "m", "openai_chat", input_tokens=10)
 
@@ -1206,3 +1223,388 @@ class TestGRBAC1Round2AdversarialRegressions:
             usage_repo.get_global_model_usage("gpt-5", actor_user_id=member.id)
         res = usage_repo.get_global_model_usage("gpt-5", actor_user_id=owner.id)
         assert res["total_tokens"] == 100
+
+
+@pytest.fixture
+def private_workspace(users_repo, workspaces_repo):
+    owner = users_repo.create_user("owner", "Owner", "owner")
+    ws = workspaces_repo.create_workspace("private", "Private", "personal", owner.id)
+    return ws, owner.id
+
+
+@pytest.mark.parametrize("kind", ["team", "engagement"])
+def test_member_cannot_provision_shared_workspace(users_repo, workspaces_repo, temp_data_root, kind):
+    member = users_repo.create_user("member", "Member", "member")
+    with pytest.raises(PermissionError):
+        workspaces_repo.create_workspace("shared", "Shared", kind, member.id)
+    assert not (temp_data_root / "workspaces").exists()
+
+
+def test_manage_members_requires_active_admin(private_workspace, users_repo, workspaces_repo):
+    ws, owner = private_workspace
+    admin = users_repo.create_user("admin", "Admin", "member").id
+    editor = users_repo.create_user("editor", "Editor", "member").id
+    target = users_repo.create_user("target", "Target", "member").id
+    add = workspaces_repo.add_workspace_member
+    add(ws.id, admin, "admin", actor_user_id=owner)
+    add(ws.id, editor, "editor", actor_user_id=admin)
+    with pytest.raises(TypeError):
+        add(ws.id, target, "admin")
+    for actor in (target, editor, None, ""):
+        with pytest.raises(PermissionError):
+            add(ws.id, target, "admin", actor_user_id=actor)
+    users_repo.disable_user(admin)
+    with pytest.raises(PermissionError):
+        add(ws.id, target, "admin", actor_user_id=admin)
+    assert workspaces_repo.get_workspace_role(ws.id, target) is None
+
+
+def test_sensitive_operations_require_active_principal(private_workspace, workspaces_repo, users_repo, tmp_path):
+    ws, owner = private_workspace
+    member = users_repo.create_user("other", "Other", "member").id
+    viewer = users_repo.create_user("viewer", "Viewer", "viewer").id
+    repo = workspaces_repo
+    repo.add_workspace_member(ws.id, viewer, "admin", actor_user_id=owner)
+    repo.set_memory(ws.id, "key", "original", actor_user_id=owner)
+    operations = (
+        (repo.export_workspace, (ws.id, tmp_path / "export.tgz", b"k")),
+        (repo.wipe_workspace, (ws.id,)),
+        (repo.set_memory, (ws.id, "key", "changed")),
+        (repo.delete_memory, (ws.id, "key")),
+        (repo.get_memory, (ws.id, "key")),
+        (repo.list_memory, (ws.id,)),
+    )
+    for operation, args in operations:
+        with pytest.raises(TypeError):
+            operation(*args)
+        for actor in (None, "", member):
+            with pytest.raises(PermissionError):
+                operation(*args, actor_user_id=actor)
+    for operation, args in operations[:4]:
+        with pytest.raises(PermissionError):
+            operation(*args, actor_user_id=viewer)
+    assert repo.get_memory(ws.id, "key", actor_user_id=viewer).content == "original"
+    assert repo.list_memory(ws.id, actor_user_id=viewer) == {"key": "original"}
+    assert not (tmp_path / "export.tgz").exists()
+    users_repo.disable_user(viewer)
+    with pytest.raises(PermissionError):
+        repo.list_memory(ws.id, actor_user_id=viewer)
+    assert repo.delete_memory(ws.id, "key", actor_user_id=owner)
+
+
+def test_message_principal_and_session_binding(
+    private_workspace, workspaces_repo, sessions_repo, usage_repo, users_repo
+):
+    ws, owner = private_workspace
+    session = sessions_repo.create_session(ws.id, "S", "solo", "always", owner)
+    other = workspaces_repo.create_workspace("other", "Other", "personal", owner)
+    viewer = users_repo.create_user("viewer", "Viewer", "viewer").id
+    workspaces_repo.add_workspace_member(ws.id, viewer, "admin", actor_user_id=owner)
+    add = sessions_repo.add_message
+    with pytest.raises(TypeError):
+        add(session.id, ws.id, "user", content_json="{}")
+    for role in ("user", "system", "assistant"):
+        for actor in ("", None):
+            with pytest.raises(PermissionError):
+                add(session.id, ws.id, role, actor, "{}")
+        with pytest.raises(PermissionError):
+            add(session.id, ws.id, role, viewer, "{}", trusted_system=True)
+    with pytest.raises(PermissionError):
+        add(session.id, ws.id, "user", None, "{}", trusted_system=True)
+    for seq, role in enumerate(("system", "assistant"), start=1):
+        assert add(session.id, ws.id, role, None, "{}", trusted_system=True).seq == seq
+
+    with pytest.raises(PermissionError) as existing:
+        add(session.id, ws.id, "user", viewer, "{}")
+    with pytest.raises(PermissionError) as missing:
+        add("missing", ws.id, "user", viewer, "{}")
+    assert str(existing.value) == str(missing.value)
+
+    for write in (
+        lambda sid: add(sid, other.id, "user", owner, "{}"),
+        lambda sid: usage_repo.record_usage(other.id, "p", "m", "w", session_id=sid, actor_user_id=owner),
+    ):
+        with pytest.raises(PermissionError) as foreign:
+            write(session.id)
+        with pytest.raises(PermissionError) as missing:
+            write("missing")
+        assert str(foreign.value) == str(missing.value)
+
+
+def test_usage_requires_authorized_writer_and_self_or_owner(
+    private_workspace, users_repo, workspaces_repo, usage_repo
+):
+    ws, owner = private_workspace
+    member = users_repo.create_user("member", "Member", "member").id
+    viewer = users_repo.create_user("viewer", "Viewer", "viewer").id
+    workspaces_repo.add_workspace_member(ws.id, viewer, "editor", actor_user_id=owner)
+    for actor in (member, viewer, ""):
+        with pytest.raises(PermissionError):
+            usage_repo.record_usage(ws.id, "p", "m", "w", actor_user_id=actor)
+    workspaces_repo.add_workspace_member(ws.id, member, "editor", actor_user_id=owner)
+    usage_repo.record_usage(ws.id, "p", "m", "w", input_tokens=12, estimated_cost_usd=1.5, actor_user_id=member)
+    queries = (
+        (usage_repo.get_total_tokens_by_user, 12),
+        (usage_repo.get_total_cost_by_user, 1.5),
+        (usage_repo.get_usage_summary_by_user, {"total_tokens": 12, "total_cost_usd": 1.5}),
+        (lambda uid, **kw: usage_repo.check_budget(uid, 10, 1, **kw),
+         {"tokens_exceeded": True, "cost_exceeded": True}),
+    )
+    for query, expected in queries:
+        assert query(member, caller_user_id=owner) == query(member, caller_user_id=member) == expected
+        with pytest.raises(TypeError):
+            query(member)
+        for actor in (viewer, None, ""):
+            with pytest.raises(PermissionError):
+                query(member, caller_user_id=actor)
+    for actor in (member, owner):
+        users_repo.disable_user(actor)
+        with pytest.raises(PermissionError):
+            usage_repo.record_usage(ws.id, "p", "m", "w", actor_user_id=actor)
+        for query, _ in queries:
+            with pytest.raises(PermissionError):
+                query(member, caller_user_id=actor)
+
+
+@pytest.mark.parametrize("operation", ["session", "set", "delete", "member", "usage", "unattributed_usage"])
+def test_wipe_wins_before_writer_acquires_lock(
+    private_workspace, users_repo, workspaces_repo, sessions_repo, usage_repo, temp_db, operation
+):
+    ws, owner = private_workspace
+    target = users_repo.create_user("target", "Target", "member").id
+    workspaces_repo.set_memory(ws.id, "key", "before", actor_user_id=owner)
+    db_path = temp_db.execute("PRAGMA database_list").fetchone()["file"]
+    with closing(setup_connection(db_path)) as second:
+        wiper = WorkspaceRepository(second, workspaces_repo.data_root)
+        completed = []
+
+        def interleave(sql):
+            if sql.startswith("BEGIN") and not completed:
+                wiper.wipe_workspace(ws.id, actor_user_id=owner)
+                completed.append(True)
+
+        writes = {
+            "session": lambda: sessions_repo.create_session(ws.id, "S", "solo", "always", owner),
+            "set": lambda: workspaces_repo.set_memory(ws.id, "key", "after", actor_user_id=owner),
+            "delete": lambda: workspaces_repo.delete_memory(ws.id, "key", actor_user_id=owner),
+            "member": lambda: workspaces_repo.add_workspace_member(ws.id, target, "editor", actor_user_id=owner),
+            "usage": lambda: usage_repo.record_usage(ws.id, "p", "m", "w", actor_user_id=owner),
+            "unattributed_usage": lambda: usage_repo.record_usage(ws.id, "p", "m", "w"),
+        }
+        temp_db.set_trace_callback(interleave)
+        try:
+            with pytest.raises(PermissionError):
+                writes[operation]()
+        finally:
+            temp_db.set_trace_callback(None)
+        assert completed == [True]
+        for table in ("sessions", "workspace_memory", "workspace_members", "usage_ledger"):
+            assert second.execute(f"SELECT count(*) FROM {table} WHERE workspace_id=?", (ws.id,)).fetchone()[0] == 0
+
+
+def test_wipe_erases_term_from_database_and_wal(private_workspace, workspaces_repo, sessions_repo, temp_db):
+    ws, owner = private_workspace
+    control = workspaces_repo.create_workspace("control", "Control", "team", owner)
+    erased, kept = "quartzsecretalpha", "zirconcontrolbeta"
+    for workspace, term in ((ws, erased), (control, kept)):
+        session = sessions_repo.create_session(workspace.id, "S", "solo", "always", owner)
+        sessions_repo.add_message(session.id, workspace.id, "user", owner, "{}", term)
+
+    db = Path(temp_db.execute("PRAGMA database_list").fetchone()["file"])
+    wal = Path(str(db) + "-wal")
+    temp_db.execute("PRAGMA wal_checkpoint(FULL)").fetchall()
+    assert temp_db.execute("PRAGMA secure_delete").fetchone()[0] == 1
+    assert temp_db.execute("SELECT v FROM messages_fts_config WHERE k='secure-delete'").fetchone()[0] == 1
+    assert erased.encode() in db.read_bytes() and erased.encode() in wal.read_bytes()
+    workspaces_repo.wipe_workspace(ws.id, actor_user_id=owner)
+    assert erased.encode() not in db.read_bytes()
+    assert not wal.exists() or erased.encode() not in wal.read_bytes()
+    assert temp_db.execute(
+        "SELECT workspace_id FROM messages_fts WHERE messages_fts MATCH ?", (kept,)
+    ).fetchone()[0] == control.id
+
+
+def test_busy_checkpoint_keeps_wipe_retryable(private_workspace, workspaces_repo, sessions_repo, temp_db):
+    ws, owner = private_workspace
+    sess = sessions_repo.create_session(ws.id, "S", "solo", "always", owner)
+    sessions_repo.add_message(sess.id, ws.id, "user", owner, "{}", "old")
+    db = temp_db.execute("PRAGMA database_list").fetchone()["file"]
+    with closing(setup_connection(db)) as reader:
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT content_text FROM messages").fetchone()[0] == "old"
+        temp_db.execute("PRAGMA busy_timeout=0")
+        with pytest.raises(sqlite3.OperationalError):
+            workspaces_repo.wipe_workspace(ws.id, actor_user_id=owner)
+        assert workspaces_repo.get_workspace(ws.id).status == "wiping"
+    workspaces_repo.wipe_workspace(ws.id, actor_user_id=owner)
+    assert workspaces_repo.get_workspace(ws.id).status == "wiped"
+    actors = temp_db.execute("SELECT actor_user_id FROM audit_events WHERE action='wipe'")
+    assert [row[0] for row in actors] == [owner]
+
+
+def test_fd_file_helpers_enforce_roles_and_containment(
+    private_workspace, users_repo, workspaces_repo, tmp_path
+):
+    ws, owner = private_workspace
+    viewer = users_repo.create_user("reader", "Reader", "viewer").id
+    repo = workspaces_repo
+    repo.add_workspace_member(ws.id, viewer, "admin", actor_user_id=owner)
+    files = Path(ws.root_path) / "files"
+    sub = files / "sub"
+    sub.mkdir()
+    repo.write_workspace_file(ws, "sub/file", b"original", actor_user_id=owner)
+    repo.write_workspace_file(ws, "sub/file", b"ok", actor_user_id=owner)
+    assert repo.read_workspace_file(ws, "sub/file", actor_user_id=viewer) == b"ok"
+    with pytest.raises(PermissionError):
+        repo.write_workspace_file(ws, "sub/file", b"denied", actor_user_id=viewer)
+    with pytest.raises(PermissionError):
+        repo.read_workspace_file(ws, "sub/file", actor_user_id="")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "file").write_bytes(b"outside")
+    repo.resolve_workspace_path(ws, "sub/file")
+    sub.rename(files / "original")
+    sub.symlink_to(outside, target_is_directory=True)
+    for path in ("sub/file", "../file", str(outside / "file")):
+        with pytest.raises(OSError):
+            repo.read_workspace_file(ws, path, actor_user_id=owner)
+        with pytest.raises(OSError):
+            repo.write_workspace_file(ws, path, b"replacement", actor_user_id=owner)
+    assert (outside / "file").read_bytes() == b"outside"
+
+
+def test_export_skips_unverifiable_file_and_directory_names(private_workspace, workspaces_repo, tmp_path):
+    ws, owner = private_workspace
+    files = Path(ws.root_path) / "files"
+    (files / "safe").write_bytes(b"safe")
+    (files / r"..\bad").write_bytes(b"omit")
+    nested = files / r"bad\dir"
+    nested.mkdir()
+    (nested / "child").write_bytes(b"omit")
+    archive = tmp_path / "files.tgz"
+    workspaces_repo.export_workspace(ws.id, archive, b"key", actor_user_id=owner)
+    with tarfile.open(archive) as tar:
+        assert [n for n in tar.getnames() if n.startswith("files/")] == ["files/safe"]
+    assert workspaces_repo.verify_workspace_export(archive, b"key")
+
+
+@pytest.fixture
+def legacy_database(tmp_path):
+    db = tmp_path / "legacy.db"
+    root = tmp_path / "workspaces" / "ws"
+    (root / "files").mkdir(parents=True)
+    (root / "files" / "note").write_bytes(b"legacy file")
+    (root / "browser").mkdir()
+    with closing(setup_connection(db)) as legacy:
+        legacy.executescript("""
+            CREATE TABLE users (id TEXT PRIMARY KEY, username TEXT UNIQUE, display_name TEXT,
+                role TEXT, auth_credentials_json TEXT DEFAULT '{}', totp_secret_enc TEXT,
+                token_budget_monthly INTEGER, usd_budget_monthly REAL, disabled_at REAL, created_at REAL);
+            CREATE TABLE workspaces (id TEXT PRIMARY KEY, slug TEXT UNIQUE, name TEXT, kind TEXT,
+                owner_user_id TEXT REFERENCES users(id), root_path TEXT, browser_profile_path TEXT,
+                memory_namespace TEXT, default_model_group TEXT DEFAULT 'main',
+                status TEXT CHECK(status IN ('active','archived','wiped')), created_at REAL);
+            CREATE TABLE workspace_members (workspace_id TEXT REFERENCES workspaces(id) ON DELETE CASCADE,
+                user_id TEXT REFERENCES users(id), workspace_role TEXT, added_at REAL,
+                PRIMARY KEY(workspace_id, user_id));
+            CREATE TABLE sessions (id TEXT PRIMARY KEY, workspace_id TEXT REFERENCES workspaces(id),
+                title TEXT, mode TEXT, trigger_mode TEXT, created_by_user_id TEXT, active_turn_lock_id TEXT,
+                created_at REAL, updated_at REAL);
+            CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,
+                workspace_id TEXT, seq INTEGER, role TEXT, actor_user_id TEXT, content_json TEXT,
+                content_text TEXT, tool_calls_json TEXT, created_at REAL, UNIQUE(session_id,seq));
+            CREATE VIRTUAL TABLE messages_fts USING fts5(content_text, workspace_id UNINDEXED,
+                session_id UNINDEXED, content='messages', content_rowid='rowid');
+            CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN
+                INSERT INTO messages_fts(rowid,content_text,workspace_id,session_id)
+                VALUES(new.rowid,new.content_text,new.workspace_id,new.session_id);
+            END;
+            CREATE TRIGGER messages_ad AFTER DELETE ON messages BEGIN
+                DELETE FROM messages_fts WHERE rowid=old.rowid;
+            END;
+            CREATE TABLE usage_ledger (id TEXT PRIMARY KEY, session_id TEXT, workspace_id TEXT,
+                actor_user_id TEXT, provider_id TEXT, model TEXT, wire_style TEXT, task TEXT,
+                input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,
+                cache_write_tokens INTEGER, reasoning_tokens INTEGER, estimated_cost_usd REAL, created_at REAL);
+            INSERT INTO users (id,username,display_name,role,created_at) VALUES ('u','u','User','member',0);
+        """)
+        legacy.execute("INSERT INTO workspaces VALUES ('ws','ws','Workspace','personal','u',?,?,'ns','main','active',0)",
+                       (str(root), str(root / "browser")))
+        legacy.executescript("""
+            INSERT INTO workspace_members VALUES ('ws','u','admin',0);
+            INSERT INTO sessions VALUES ('s','ws','Title','solo','always','u',NULL,0,0);
+            INSERT INTO messages VALUES ('m','s','ws',1,'user','u','{}','legacyterm',NULL,0);
+            INSERT INTO usage_ledger VALUES ('use','s','ws','u','p','m','w','main',4,0,0,0,0,1,0);
+        """)
+    return db, root
+
+
+@pytest.mark.parametrize("version", [0, 1])
+def test_upgrade_populated_legacy_database_and_wipe(legacy_database, tmp_path, version):
+    db, root = legacy_database
+    with closing(setup_connection(db)) as legacy:
+        legacy.execute(f"PRAGMA user_version={version}")
+    with closing(initialize_database(db)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert conn.execute("SELECT count(*) FROM messages_fts WHERE messages_fts MATCH 'legacyterm'").fetchone()[0] == 1
+        assert UsageRepository(conn).get_total_tokens_by_user("u", caller_user_id="u") == 4
+        with pytest.raises(sqlite3.IntegrityError), conn:
+            conn.execute("UPDATE messages SET workspace_id='missing' WHERE id='m'")
+        with conn:
+            conn.execute("UPDATE messages SET content_text='updatedterm' WHERE id='m'")
+    with closing(initialize_database(db)) as conn:
+        matches = "SELECT count(*) FROM messages_fts WHERE messages_fts MATCH ?"
+        assert conn.execute(matches, ("legacyterm",)).fetchone()[0] == 0
+        assert conn.execute(matches, ("updatedterm",)).fetchone()[0] == 1
+        repo = WorkspaceRepository(conn, tmp_path)
+        repo.wipe_workspace("ws", actor_user_id="u")
+        assert not root.exists()
+        assert repo.get_workspace("ws").status == "wiped"
+        assert conn.execute(matches, ("updatedterm",)).fetchone()[0] == 0
+        assert conn.execute("SELECT actor_user_id FROM audit_events WHERE action='wipe'").fetchone()[0] == "u"
+
+
+def test_failed_migration_preserves_original_database(legacy_database):
+    db, _ = legacy_database
+    with closing(setup_connection(db)) as legacy, legacy:
+        legacy.execute("UPDATE usage_ledger SET session_id='absent'")
+        legacy.execute("PRAGMA user_version=1")
+    with pytest.raises(sqlite3.IntegrityError):
+        initialize_database(db)
+    with closing(setup_connection(db)) as legacy:
+        assert legacy.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert legacy.execute("SELECT session_id FROM usage_ledger").fetchone()[0] == "absent"
+        assert legacy.execute("SELECT count(*) FROM messages_fts WHERE messages_fts MATCH 'legacyterm'").fetchone()[0] == 1
+        with pytest.raises(sqlite3.IntegrityError), legacy:
+            legacy.execute("UPDATE workspaces SET status='wiping' WHERE id='ws'")
+
+
+@pytest.mark.parametrize("operation", ["read", "write"])
+def test_file_io_keeps_open_parent_when_directory_is_replaced(
+    private_workspace, workspaces_repo, monkeypatch, operation
+):
+    ws, owner = private_workspace
+    files = Path(ws.root_path) / "files"
+    parent = files / "parent"
+    saved = files / "saved"
+    replacement = files / "replacement"
+    for directory, content in ((parent, b"original"), (replacement, b"replacement")):
+        directory.mkdir()
+        (directory / "leaf").write_bytes(content)
+    open_file = os.open
+
+    def swap_before_leaf_open(path, flags, mode=0o777, *, dir_fd=None):
+        if Path(path).name == "leaf":
+            parent.rename(saved)
+            replacement.rename(parent)
+        return open_file(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", swap_before_leaf_open)
+    if operation == "read":
+        assert workspaces_repo.read_workspace_file(ws, "parent/leaf", actor_user_id=owner) == b"original"
+    else:
+        workspaces_repo.write_workspace_file(ws, "parent/leaf", b"changed", actor_user_id=owner)
+        assert (saved / "leaf").read_bytes() == b"changed"
+    assert (parent / "leaf").read_bytes() == b"replacement"

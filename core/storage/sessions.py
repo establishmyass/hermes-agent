@@ -14,6 +14,8 @@ from .models import (
     SessionRecord,
     TriggerMode,
 )
+from .schema import immediate_transaction
+from .workspaces import require_active_workspace, require_workspace_action
 
 
 def _quote_fts5_phrase(query: str) -> str:
@@ -34,25 +36,6 @@ class SessionRepository:
     def __init__(self, conn: sqlite3.Connection):
         self.conn = conn
 
-    def _assert_active_user_can_write(self, user_id: str, workspace_id: str) -> None:
-        cursor = self.conn.cursor()
-        cursor.execute("SELECT role, disabled_at FROM users WHERE id = ?", (user_id,))
-        user_row = cursor.fetchone()
-        if user_row is None or user_row["disabled_at"] is not None:
-            raise PermissionError(f"User missing or disabled: {user_id}")
-        role = user_row["role"]
-        if role == "owner":
-            return
-        if role == "viewer":
-            raise PermissionError(f"Viewer {user_id} cannot write to workspace {workspace_id}")
-        cursor.execute(
-            "SELECT workspace_role FROM workspace_members WHERE workspace_id = ? AND user_id = ?",
-            (workspace_id, user_id),
-        )
-        member_row = cursor.fetchone()
-        if member_row is None or member_row["workspace_role"] not in ("editor", "admin"):
-            raise PermissionError(f"User {user_id} lacks write permission in workspace {workspace_id}")
-
     def create_session(
         self,
         workspace_id: str,
@@ -61,26 +44,20 @@ class SessionRepository:
         trigger_mode: TriggerMode,
         created_by_user_id: str,
     ) -> SessionRecord:
-        cursor = self.conn.cursor()
-        cursor.execute("SELECT status FROM workspaces WHERE id = ?", (workspace_id,))
-        ws_row = cursor.fetchone()
-        if ws_row is None or ws_row["status"] != "active":
-            raise PermissionError(f"Cannot create session in non-active workspace: {workspace_id}")
-
-        self._assert_active_user_can_write(created_by_user_id, workspace_id)
-
-        session_id = str(uuid.uuid4())
-        now = time.time()
-        cursor.execute(
-            """
-            INSERT INTO sessions (
-                id, workspace_id, title, mode, trigger_mode,
-                created_by_user_id, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (session_id, workspace_id, title, mode, trigger_mode, created_by_user_id, now, now),
-        )
-        self.conn.commit()
+        with immediate_transaction(self.conn):
+            require_workspace_action(self.conn, created_by_user_id, workspace_id, "write_message")
+            cursor = self.conn.cursor()
+            session_id = str(uuid.uuid4())
+            now = time.time()
+            cursor.execute(
+                """
+                INSERT INTO sessions (
+                    id, workspace_id, title, mode, trigger_mode,
+                    created_by_user_id, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (session_id, workspace_id, title, mode, trigger_mode, created_by_user_id, now, now),
+            )
         return SessionRecord(
             id=session_id,
             workspace_id=workspace_id,
@@ -196,48 +173,40 @@ class SessionRepository:
         content_text: str = "",
         tool_calls_json: Optional[str] = None,
         lock_id: Optional[str] = None,
+        *,
+        trusted_system: bool = False,
     ) -> MessageRecord:
         ws_id = _require_workspace_id(workspace_id)
         message_id = str(uuid.uuid4())
         now = time.time()
         cursor = self.conn.cursor()
 
-        try:
-            cursor.execute("BEGIN IMMEDIATE")
+        with immediate_transaction(self.conn):
+            if actor_user_id is None:
+                if trusted_system is not True or role not in ("system", "assistant"):
+                    raise PermissionError("An authenticated message actor is required")
+                require_active_workspace(self.conn, ws_id)
+            else:
+                require_workspace_action(self.conn, actor_user_id, ws_id, "write_message")
 
             cursor.execute(
-                "SELECT id, workspace_id, active_turn_lock_id FROM sessions WHERE id = ?",
-                (session_id,),
+                "SELECT id, workspace_id, active_turn_lock_id FROM sessions WHERE id = ? AND workspace_id = ?",
+                (session_id, ws_id),
             )
             session_row = cursor.fetchone()
             if session_row is None:
-                cursor.execute("ROLLBACK")
-                raise ValueError(f"Session not found: {session_id}")
-            if session_row["workspace_id"] != ws_id:
-                cursor.execute("ROLLBACK")
-                raise PermissionError(f"Session {session_id} does not belong to workspace {ws_id}")
-
-            cursor.execute("SELECT status FROM workspaces WHERE id = ?", (ws_id,))
-            ws_row = cursor.fetchone()
-            if ws_row is None or ws_row["status"] != "active":
-                cursor.execute("ROLLBACK")
-                raise PermissionError(f"Workspace {ws_id} is not active")
-
-            if actor_user_id is not None:
-                self._assert_active_user_can_write(actor_user_id, ws_id)
+                raise PermissionError("Session unavailable in this workspace")
 
             active_lock = session_row["active_turn_lock_id"]
             if active_lock is not None:
                 if lock_id != active_lock:
-                    cursor.execute("ROLLBACK")
                     raise PermissionError(f"Session {session_id} is locked by another turn")
             elif lock_id is not None:
-                cursor.execute("ROLLBACK")
                 raise PermissionError(f"Lock {lock_id} is not held on session {session_id}")
 
             cursor.execute(
-                "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM messages WHERE session_id = ?",
-                (session_id,),
+                "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM messages WHERE session_id = ? AND workspace_id = ?",
+                (session_id, ws_id),
             )
             next_seq = cursor.fetchone()["next_seq"]
 
@@ -261,13 +230,6 @@ class SessionRepository:
                     now,
                 ),
             )
-            cursor.execute("COMMIT")
-        except Exception:
-            try:
-                cursor.execute("ROLLBACK")
-            except sqlite3.Error:
-                pass
-            raise
 
         return MessageRecord(
             id=message_id,

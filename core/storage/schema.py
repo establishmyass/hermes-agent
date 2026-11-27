@@ -6,8 +6,9 @@ Handles connection setup, PRAGMAs, idempotent schema creation, and FTS5 indexing
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Optional
 
 
 def setup_connection(db_path: str | Path) -> sqlite3.Connection:
@@ -20,6 +21,8 @@ def setup_connection(db_path: str | Path) -> sqlite3.Connection:
     Returns:
         sqlite3.Connection configured with WAL, foreign keys, and auto-vacuum.
     """
+    if sqlite3.sqlite_version_info < (3, 42, 0):
+        raise sqlite3.NotSupportedError("WP-07 requires SQLite 3.42 or later for FTS5 secure deletion")
     conn = sqlite3.connect(str(db_path), timeout=30.0)
     conn.row_factory = sqlite3.Row
 
@@ -27,6 +30,7 @@ def setup_connection(db_path: str | Path) -> sqlite3.Connection:
     # CRITICAL: Set auto_vacuum BEFORE creating any tables on fresh DB
     conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
     conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA secure_delete=ON")
     conn.execute("PRAGMA recursive_triggers=ON")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
@@ -36,13 +40,82 @@ def setup_connection(db_path: str | Path) -> sqlite3.Connection:
     return conn
 
 
-def create_tables(conn: sqlite3.Connection) -> None:
-    """
-    Create all required tables idempotently.
+@contextmanager
+def immediate_transaction(conn: sqlite3.Connection) -> Iterator[None]:
+    """Acquire the writer lock before checking the state that permits the write."""
+    conn.execute("BEGIN IMMEDIATE")
+    with conn:
+        yield
 
-    Args:
-        conn: sqlite3 connection with foreign_keys enabled.
-    """
+
+_TABLE_DEFINITIONS = {
+    "workspaces": """(
+        id TEXT PRIMARY KEY,
+        slug TEXT UNIQUE NOT NULL,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('personal', 'team', 'engagement')),
+        owner_user_id TEXT NOT NULL REFERENCES users(id),
+        root_path TEXT NOT NULL,
+        browser_profile_path TEXT NOT NULL,
+        memory_namespace TEXT NOT NULL,
+        default_model_group TEXT NOT NULL DEFAULT 'main',
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived', 'wiping', 'wiped')),
+        created_at REAL NOT NULL
+    )""",
+    "sessions": """(
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        title TEXT NOT NULL,
+        mode TEXT NOT NULL CHECK (mode IN ('solo', 'team_room')),
+        trigger_mode TEXT NOT NULL CHECK (trigger_mode IN ('always', 'mention')),
+        created_by_user_id TEXT NOT NULL REFERENCES users(id),
+        active_turn_lock_id TEXT,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL,
+        UNIQUE (id, workspace_id)
+    )""",
+    "messages": """(
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        role TEXT NOT NULL,
+        actor_user_id TEXT,
+        content_json TEXT NOT NULL,
+        content_text TEXT NOT NULL DEFAULT '',
+        tool_calls_json TEXT,
+        created_at REAL NOT NULL,
+        UNIQUE (session_id, seq),
+        FOREIGN KEY (session_id, workspace_id) REFERENCES sessions(id, workspace_id) ON DELETE CASCADE
+    )""",
+    "usage_ledger": """(
+        id TEXT PRIMARY KEY,
+        session_id TEXT,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        actor_user_id TEXT,
+        provider_id TEXT NOT NULL,
+        model TEXT NOT NULL,
+        wire_style TEXT NOT NULL,
+        task TEXT NOT NULL DEFAULT 'main',
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+        reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+        estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
+        created_at REAL NOT NULL,
+        FOREIGN KEY (session_id, workspace_id) REFERENCES sessions(id, workspace_id) ON DELETE CASCADE
+    )""",
+}
+
+
+def create_tables(conn: sqlite3.Connection) -> None:
+    """Create and commit the WP-07 tables and their secure FTS5 configuration."""
+    with conn:
+        _create_tables(conn)
+
+
+def _create_tables(conn: sqlite3.Connection) -> None:
     cursor = conn.cursor()
 
     # Users table
@@ -61,22 +134,8 @@ def create_tables(conn: sqlite3.Connection) -> None:
     )
     """)
 
-    # Workspaces table
-    cursor.execute("""
-    CREATE TABLE IF NOT EXISTS workspaces (
-        id TEXT PRIMARY KEY,
-        slug TEXT UNIQUE NOT NULL,
-        name TEXT NOT NULL,
-        kind TEXT NOT NULL CHECK (kind IN ('personal', 'team', 'engagement')),
-        owner_user_id TEXT NOT NULL REFERENCES users(id),
-        root_path TEXT NOT NULL,
-        browser_profile_path TEXT NOT NULL,
-        memory_namespace TEXT NOT NULL,
-        default_model_group TEXT NOT NULL DEFAULT 'main',
-        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived', 'wiping', 'wiped')),
-        created_at REAL NOT NULL
-    )
-    """)
+    for table, definition in _TABLE_DEFINITIONS.items():
+        cursor.execute(f"CREATE TABLE IF NOT EXISTS {table} {definition}")
 
     # Workspace members table
     cursor.execute("""
@@ -86,40 +145,6 @@ def create_tables(conn: sqlite3.Connection) -> None:
         workspace_role TEXT NOT NULL CHECK (workspace_role IN ('admin', 'editor', 'viewer')),
         added_at REAL NOT NULL,
         PRIMARY KEY (workspace_id, user_id)
-    )
-    """)
-
-    # Sessions table
-    cursor.execute("""
-    CREATE TABLE IF NOT EXISTS sessions (
-        id TEXT PRIMARY KEY,
-        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-        title TEXT NOT NULL,
-        mode TEXT NOT NULL CHECK (mode IN ('solo', 'team_room')),
-        trigger_mode TEXT NOT NULL CHECK (trigger_mode IN ('always', 'mention')),
-        created_by_user_id TEXT NOT NULL REFERENCES users(id),
-        active_turn_lock_id TEXT,
-        created_at REAL NOT NULL,
-        updated_at REAL NOT NULL,
-        UNIQUE (id, workspace_id)
-    )
-    """)
-
-    # Messages table (composite FK guarantees session belongs to workspace_id)
-    cursor.execute("""
-    CREATE TABLE IF NOT EXISTS messages (
-        id TEXT PRIMARY KEY,
-        session_id TEXT NOT NULL,
-        workspace_id TEXT NOT NULL,
-        seq INTEGER NOT NULL,
-        role TEXT NOT NULL,
-        actor_user_id TEXT,
-        content_json TEXT NOT NULL,
-        content_text TEXT NOT NULL DEFAULT '',
-        tool_calls_json TEXT,
-        created_at REAL NOT NULL,
-        UNIQUE (session_id, seq),
-        FOREIGN KEY (session_id, workspace_id) REFERENCES sessions(id, workspace_id) ON DELETE CASCADE
     )
     """)
 
@@ -134,6 +159,8 @@ def create_tables(conn: sqlite3.Connection) -> None:
     )
     """)
 
+    cursor.execute("INSERT INTO messages_fts(messages_fts, rank) VALUES('secure-delete', 1)")
+
     # Workspace memory table
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS workspace_memory (
@@ -144,28 +171,6 @@ def create_tables(conn: sqlite3.Connection) -> None:
         updated_by_user_id TEXT,
         updated_at REAL NOT NULL,
         UNIQUE (workspace_id, key)
-    )
-    """)
-
-    # Usage ledger table (enforces workspace existence and session/workspace pairing when session_id is non-null)
-    cursor.execute("""
-    CREATE TABLE IF NOT EXISTS usage_ledger (
-        id TEXT PRIMARY KEY,
-        session_id TEXT,
-        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-        actor_user_id TEXT,
-        provider_id TEXT NOT NULL,
-        model TEXT NOT NULL,
-        wire_style TEXT NOT NULL,
-        task TEXT NOT NULL DEFAULT 'main',
-        input_tokens INTEGER NOT NULL DEFAULT 0,
-        output_tokens INTEGER NOT NULL DEFAULT 0,
-        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
-        cache_write_tokens INTEGER NOT NULL DEFAULT 0,
-        reasoning_tokens INTEGER NOT NULL DEFAULT 0,
-        estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
-        created_at REAL NOT NULL,
-        FOREIGN KEY (session_id, workspace_id) REFERENCES sessions(id, workspace_id) ON DELETE CASCADE
     )
     """)
 
@@ -183,8 +188,6 @@ def create_tables(conn: sqlite3.Connection) -> None:
         created_at REAL NOT NULL
     )
     """)
-
-    conn.commit()
 
 
 def create_triggers(conn: sqlite3.Connection) -> None:
@@ -251,8 +254,6 @@ def create_triggers(conn: sqlite3.Connection) -> None:
         VALUES (new.rowid, new.content_text, new.workspace_id, new.session_id);
     END
     """)
-
-    conn.commit()
 
 
 def create_indexes(conn: sqlite3.Connection) -> None:
@@ -334,21 +335,46 @@ def create_indexes(conn: sqlite3.Connection) -> None:
     ON audit_events(created_at)
     """)
 
-    conn.commit()
+
+def _upgrade_legacy_tables(conn: sqlite3.Connection) -> None:
+    # Child tables keep their original FK targets throughout the SQLite table rebuild.
+    for trigger in ("messages_ai", "messages_ad", "messages_au"):
+        conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+    conn.execute("DROP TABLE IF EXISTS messages_fts")
+    for table, definition in _TABLE_DEFINITIONS.items():
+        conn.execute(f"CREATE TABLE {table}_v2 {definition}")
+        columns = ", ".join(row["name"] for row in conn.execute(f"PRAGMA table_info({table}_v2)"))
+        conn.execute(f"INSERT INTO {table}_v2 ({columns}) SELECT {columns} FROM {table}")
+        conn.execute(f"DROP TABLE {table}")
+        conn.execute(f"ALTER TABLE {table}_v2 RENAME TO {table}")
 
 
 def initialize_database(db_path: str | Path) -> sqlite3.Connection:
-    """
-    Initialize a fresh SQLite database with schema and indexes.
-
-    Args:
-        db_path: Path to the database file.
-
-    Returns:
-        sqlite3.Connection ready for use.
-    """
+    """Create or atomically upgrade a WP-07 database. FTS5 secure deletion needs SQLite 3.42+."""
     conn = setup_connection(db_path)
-    create_tables(conn)
-    create_triggers(conn)
-    create_indexes(conn)
-    return conn
+    try:
+        # SQLite requires foreign_keys to be disabled outside the rebuild transaction.
+        conn.execute("PRAGMA foreign_keys=OFF")
+        with immediate_transaction(conn):
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version > 2:
+                raise ValueError(f"Unsupported WP-07 schema version: {version}")
+            if version < 2:
+                legacy = conn.execute(
+                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workspaces'"
+                ).fetchone()
+                if legacy:
+                    _upgrade_legacy_tables(conn)
+                _create_tables(conn)
+                create_triggers(conn)
+                create_indexes(conn)
+                if legacy:
+                    conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
+                    if conn.execute("PRAGMA foreign_key_check").fetchone():
+                        raise sqlite3.IntegrityError("Legacy WP-07 data violates workspace foreign keys")
+                conn.execute("PRAGMA user_version=2")
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
+    except BaseException:
+        conn.close()
+        raise
