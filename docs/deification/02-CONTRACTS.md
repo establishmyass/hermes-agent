@@ -1,23 +1,37 @@
 # Deification — Strict Subsystem Interface Contracts (v1)
 
-> **Purpose:** Every component built by Claude Code (or Pi) and audited by Codex MUST conform to these contracts. Changes to contracts require Antigravity (Architect) sign-off before implementation.
+> **Purpose:** Every component implemented by Codex (or Pi backup) and audited by fresh read-only Codex security gates MUST conform to these contracts. Changes to contracts require Antigravity (Architect) sign-off.
 
 ---
 
 ## Contract A — Go VPS Host Broker (Unix Socket RPC & Tier 2 Auth)
 
 ### A.1 Transport & Host Isolation
-- **Socket path (host):** `/run/agent-broker/broker.sock`. Bind-mount the **parent directory** `/run/agent-broker:/run/agent-broker` into the container (NEVER bind-mount the individual `.sock` file, so broker restarts that recreate the socket inode never leave a running container pinned to a stale inode). Parent directory owned by `broker:agent-container`, mode `0750`, socket `0660`.
-- **Framing:** Newline-delimited JSON-RPC 2.0 (max frame size `1 MiB`, hard read/write timeout `30s`, streaming logs capped at `64 KiB/chunk`).
+- **Socket path (host):** `/run/agent-broker/broker.sock` lives in a dedicated directory owned by `broker:agent-container` (directory mode `0750`, socket mode `0660`). Bind-mount `/run/agent-broker:/run/agent-broker:ro` into the container (NEVER bind-mount the individual `.sock` file). The service preserves the directory on stop and atomically publishes the socket there on startup so clients reconnect by pathname after a disconnect. The host keeps the startup lock in a separate, unmounted directory owned by the broker with mode `0700` (default `/run/agent-broker-lock/broker.lock`, configurable with `--lock-file`).
+- **Framing:** Newline-delimited JSON-RPC 2.0 (max frame size `1 MiB`, hard read/write timeout `30s`, `systemd.logs` and `container.logs` capped at 65,536 encoded bytes including the envelope and newline, with `truncated: true` when text is cut).
 - **No ambient privilege leakage:** The broker reads its static policy from `/etc/agent-broker/policy.yaml` (owned `root:root`, mode `0640`, NOT mounted into the container). The container can NEVER modify broker policy.
 
 ### A.2 Privilege Tiers & Method Table
 
 | Tier | Policy | RPC Methods | Approval Requirement |
 | :--- | :--- | :--- | :--- |
-| **Tier 0** *(Read-Only)* | Auto-allow (Owner & allowed Members) | `host.metrics`, `systemd.status`, `systemd.logs`, `container.list`, `container.logs`, `audit.tail` | None (logged). |
-| **Tier 1** *(Allowlisted Ops)* | Auto-allow (`Owner` role only) + immutable audit | `systemd.restart(unit)`, `container.start/stop/restart(id)`, `container.deploy(stack)`, `proxy.reload()`, `script.run(preset_name, args)` | Static allowlist check in `/etc/agent-broker/policy.yaml` (containers restricted to label `managed-by=deified-agent`; units restricted to explicit allowlist). |
+| **Tier 0** *(Read-Only)* | Auto-allow (Owner & allowed Members) | `host.metrics`, `systemd.status`, `systemd.logs`, `container.list`, `container.logs`, `audit.tail` | Host-signed principal token. |
+| **Tier 1** *(Allowlisted Ops)* | Auto-allow (`Owner` role only) + immutable audit | `systemd.restart(unit)`, `container.start/stop/restart(id)`, `container.deploy(stack)`, `proxy.reload()`, `script.run(preset_name, args)` | Host-signed principal token with the owner role plus static allowlist check in `/etc/agent-broker/policy.yaml` (containers restricted to label `managed-by=deified-agent`; units restricted to explicit allowlist). |
 | **Tier 2** *(Privileged / Arbitrary)* | **Deny by default** unless accompanied by valid host-issued approval token | `host.exec(argv, cwd, timeout)`, `host.file_patch(path, diff)`, `firewall.apply(rule)`, `systemd.unit_write(unit, content)` | **Host-Verified WebAuthn Passkey or TOTP Challenge** (see A.3). |
+
+#### Tier 0 and Tier 1 principal tokens
+
+A trusted host issuer authenticates the actor, determines their role, and signs the requested operation. Configure `tier1_hmac_key_file` with the absolute path to a file directly under `/etc/agent-broker/` containing 32 random bytes. Use a root-owned `0640` or stricter file, grant the broker read access, and keep the key off the agent container. Omitting the setting denies both tiers.
+
+The issuer supplies `params.principal_token` as `<expiry>.<hex HMAC-SHA256>`. Expiry is decimal Unix time in seconds and must be in the next 120 seconds. Compute the MAC over a UTF-8 JSON array of strings encoded with Go's compact `encoding/json.Marshal` (including HTML escaping), in this order:
+
+```text
+["agent-broker/principal/v1", expiry, raw_json_rpc_id, method, actor_user_id, actor_role, workspace_id, unit, container_id, preset_name, max_lines, ...script_args]
+```
+
+Use the exact JSON literal for the RPC ID (including quotes for a string ID), empty strings for unused target fields, the effective decimal `max_lines` (default `"50"`, including for methods without that parameter), and one array element per script argument in order. The assertion authorizes that exact request until expiry. Repeating it within that window can repeat the operation.
+
+The broker reserves audit capacity before admission. Saturation returns `-32004 RATE_LIMITED`. Admitted outcomes stay queued through a response timeout until the writer finishes. For Tier 1 the broker journals an `allow` before dispatch and a `completed` or `failed` entry with the same `request_id` and RPC `error_code` afterward (zero on success). A lone authorization leaves the outcome unknown. `audit.tail` returns the newest complete records that fit in a 65,536-byte NDJSON response and sets `truncated` when it drops older requested records.
 
 ### A.3 Forgery-Resistant Tier 2 Approval Flow
 Even if an attacker achieves **full RCE inside the rootless container**, they MUST NOT be able to forge a Tier 2 approval:
@@ -39,6 +53,8 @@ Even if an attacker achieves **full RCE inside the rootless container**, they MU
   "params": {
     "unit": "caddy.service",
     "actor_user_id": "usr_owner_1",
+    "actor_role": "owner",
+    "principal_token": "<expiry>.<host-generated-mac>",
     "workspace_id": "ws_ops_1",
     "approval_id": null
   }
