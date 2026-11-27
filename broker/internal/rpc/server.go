@@ -62,7 +62,7 @@ func (s *Server) admit(work context.Context, deadline time.Time) (*call, context
 }
 
 func limitReply(conn *net.UnixConn, deadline time.Time) {
-	write(conn, Response{Version: "2.0", Error: &Error{rateLimited, "RATE_LIMITED"}}, deadline)
+	write(conn, Response{Version: "2.0", Error: &Error{Code: rateLimited, Message: "RATE_LIMITED"}}, deadline)
 }
 
 func (s *Server) connection(stop, work context.Context, conn *net.UnixConn, deadline time.Time, c *call, cancel context.CancelFunc) {

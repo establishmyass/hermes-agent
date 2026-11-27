@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"agent-broker/internal/audit"
+	"agent-broker/internal/auth"
 	"agent-broker/internal/ops"
 	"agent-broker/internal/policy"
 )
@@ -23,24 +24,30 @@ const (
 	internalError    = -32603
 	policyDenied     = -32001
 	approvalRequired = -32002
+	approvalInvalid  = -32003
 	rateLimited      = -32004
 )
 
 type Operations interface {
 	Prepare(context.Context, string, policy.Params) (ops.Action, error)
 }
+type Tier2Operations func(string, ops.Tier2) (ops.Action, error)
+
 type Handler struct {
 	Policy         *policy.Config
 	Ops            Operations
 	Audit          Journal
+	Approvals      *auth.Store
+	PrepareTier2   Tier2Operations
 	writer, reader chan struct{}
 	admissions     chan struct{}
 	pending        sync.WaitGroup
 }
 
 type Error struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
+	Code    int           `json:"code"`
+	Message string        `json:"message"`
+	Data    *auth.Pending `json:"data,omitempty"`
 }
 type Response struct {
 	Version  string          `json:"jsonrpc"`
@@ -65,7 +72,7 @@ func (c *call) fail(code int, message string) Response {
 	if c.executing {
 		decision = "failed"
 	}
-	return c.finish(decision, code, Response{Version: "2.0", ID: c.id, Error: &Error{code, message}})
+	return c.finish(decision, code, Response{Version: "2.0", ID: c.id, Error: &Error{Code: code, Message: message}})
 }
 
 // Parse the two flat wire objects with exact, unique field names. The size
@@ -183,14 +190,9 @@ func (c *call) handle(frame []byte) Response {
 	if !utf8.Valid(frame) || !json.Valid(frame) {
 		return c.fail(parseError, "Parse error")
 	}
-	envelope, ok := object(frame, 4)
+	envelope, ok := object(frame, 8)
 	if !ok || str(envelope["jsonrpc"]) != "2.0" {
 		return c.fail(invalidRequest, "Invalid Request")
-	}
-	for key := range envelope {
-		if key != "jsonrpc" && key != "id" && key != "method" && key != "params" {
-			return c.fail(invalidRequest, "Invalid Request")
-		}
 	}
 	id := envelope["id"]
 	if len(id) == 0 || len(id) > 256 || (id[0] != '"' && id[0] != '-' && (id[0] < '0' || id[0] > '9')) {
@@ -206,6 +208,15 @@ func (c *call) handle(frame []byte) Response {
 		return c.fail(invalidRequest, "Invalid method")
 	}
 	c.event.Method = brief(name)
+	for key := range envelope {
+		if key != "jsonrpc" && key != "id" && key != "method" && key != "params" {
+			if m, known := policy.Lookup(name); known && m.Tier == 2 {
+				c.event.Tier = 2
+				return c.fail(approvalInvalid, "APPROVAL_INVALID")
+			}
+			return c.fail(invalidRequest, "Invalid Request")
+		}
+	}
 	fields, ok := object(envelope["params"], 12)
 	if envelope["params"] == nil {
 		ok = true
@@ -224,19 +235,25 @@ func (c *call) handle(frame []byte) Response {
 			break
 		}
 	}
+	var action ops.Action
 	if m.Tier == 2 {
-		return c.fail(approvalRequired, "APPROVAL_REQUIRED")
-	}
-	token := str(fields["principal_token"])
-	delete(fields, "principal_token")
-	if ok && token == "" {
-		return c.fail(policyDenied, "POLICY_DENIED")
-	}
-	if !ok || !params(fields, m, &p) {
-		return c.fail(invalidParams, "Invalid params")
-	}
-	if h.Policy.Authorize(name, p, id, token) != nil {
-		return c.fail(policyDenied, "POLICY_DENIED")
+		var reply *Response
+		action, reply = c.tier2(name, fields, ok, p)
+		if reply != nil {
+			return *reply
+		}
+	} else {
+		token := str(fields["principal_token"])
+		delete(fields, "principal_token")
+		if ok && token == "" {
+			return c.fail(policyDenied, "POLICY_DENIED")
+		}
+		if !ok || !params(fields, m, &p) {
+			return c.fail(invalidParams, "Invalid params")
+		}
+		if h.Policy.Authorize(name, p, id, token) != nil {
+			return c.fail(policyDenied, "POLICY_DENIED")
+		}
 	}
 	var result any
 	var err error
@@ -255,14 +272,15 @@ func (c *call) handle(frame []byte) Response {
 			actionCtx, cancel = context.WithDeadline(ctx, deadline.Add(-min(time.Until(deadline)/5, 100*time.Millisecond)))
 			defer cancel()
 		}
-		var action ops.Action
-		action, err = h.Ops.Prepare(actionCtx, name, p)
+		if action == nil {
+			action, err = h.Ops.Prepare(actionCtx, name, p)
+		}
 		if err == nil {
 			if actionCtx.Err() != nil {
 				return c.fail(internalError, "Request timed out")
 			}
 			// Refuse to start a mutation until its authorization is durable.
-			if m.Tier == 1 {
+			if m.Tier >= 1 {
 				auth := c.event
 				auth.Decision = "allow"
 				if _, err := waitForIO(actionCtx, h.writer, func() (struct{}, error) {
@@ -271,7 +289,7 @@ func (c *call) handle(frame []byte) Response {
 					return c.fail(internalError, "Audit unavailable")
 				}
 			}
-			c.executing = m.Tier == 1
+			c.executing = m.Tier >= 1
 			if err = actionCtx.Err(); err == nil {
 				result, err = action(actionCtx)
 			}
@@ -290,5 +308,5 @@ func (c *call) handle(frame []byte) Response {
 	if c.executing {
 		decision = "completed"
 	}
-	return c.finish(decision, 0, Response{Version: "2.0", ID: id, Result: result, logFrame: name == "systemd.logs" || name == "container.logs"})
+	return c.finish(decision, 0, Response{Version: "2.0", ID: id, Result: result, logFrame: name == "host.exec" || name == "systemd.logs" || name == "container.logs"})
 }

@@ -64,7 +64,7 @@ func (c *call) finish(decision string, code int, resp Response) Response {
 			return resp
 		}
 	}
-	return Response{Version: "2.0", ID: c.id, Error: &Error{internalError, "Audit unavailable"}}
+	return Response{Version: "2.0", ID: c.id, Error: &Error{Code: internalError, Message: "Audit unavailable"}}
 }
 
 // File I/O (including fsync) cannot be canceled. Keep its slot until the actual
