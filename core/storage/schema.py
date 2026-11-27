@@ -27,6 +27,7 @@ def setup_connection(db_path: str | Path) -> sqlite3.Connection:
     # CRITICAL: Set auto_vacuum BEFORE creating any tables on fresh DB
     conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
     conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA recursive_triggers=ON")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA cache_size=10000")
@@ -72,7 +73,7 @@ def create_tables(conn: sqlite3.Connection) -> None:
         browser_profile_path TEXT NOT NULL,
         memory_namespace TEXT NOT NULL,
         default_model_group TEXT NOT NULL DEFAULT 'main',
-        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived', 'wiped')),
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived', 'wiping', 'wiped')),
         created_at REAL NOT NULL
     )
     """)
@@ -99,15 +100,16 @@ def create_tables(conn: sqlite3.Connection) -> None:
         created_by_user_id TEXT NOT NULL REFERENCES users(id),
         active_turn_lock_id TEXT,
         created_at REAL NOT NULL,
-        updated_at REAL NOT NULL
+        updated_at REAL NOT NULL,
+        UNIQUE (id, workspace_id)
     )
     """)
 
-    # Messages table
+    # Messages table (composite FK guarantees session belongs to workspace_id)
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS messages (
         id TEXT PRIMARY KEY,
-        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        session_id TEXT NOT NULL,
         workspace_id TEXT NOT NULL,
         seq INTEGER NOT NULL,
         role TEXT NOT NULL,
@@ -116,11 +118,12 @@ def create_tables(conn: sqlite3.Connection) -> None:
         content_text TEXT NOT NULL DEFAULT '',
         tool_calls_json TEXT,
         created_at REAL NOT NULL,
-        UNIQUE (session_id, seq)
+        UNIQUE (session_id, seq),
+        FOREIGN KEY (session_id, workspace_id) REFERENCES sessions(id, workspace_id) ON DELETE CASCADE
     )
     """)
 
-    # Messages FTS5 virtual table
+    # Messages FTS5 external-content virtual table
     cursor.execute("""
     CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
         content_text,
@@ -144,12 +147,12 @@ def create_tables(conn: sqlite3.Connection) -> None:
     )
     """)
 
-    # Usage ledger table
+    # Usage ledger table (enforces workspace existence and session/workspace pairing when session_id is non-null)
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS usage_ledger (
         id TEXT PRIMARY KEY,
         session_id TEXT,
-        workspace_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
         actor_user_id TEXT,
         provider_id TEXT NOT NULL,
         model TEXT NOT NULL,
@@ -161,7 +164,8 @@ def create_tables(conn: sqlite3.Connection) -> None:
         cache_write_tokens INTEGER NOT NULL DEFAULT 0,
         reasoning_tokens INTEGER NOT NULL DEFAULT 0,
         estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
-        created_at REAL NOT NULL
+        created_at REAL NOT NULL,
+        FOREIGN KEY (session_id, workspace_id) REFERENCES sessions(id, workspace_id) ON DELETE CASCADE
     )
     """)
 
@@ -192,7 +196,7 @@ def create_triggers(conn: sqlite3.Connection) -> None:
     """
     cursor = conn.cursor()
 
-    # Audit events are immutable: prevent UPDATE and DELETE
+    # Audit events are immutable: prevent UPDATE, DELETE, and INSERT OR REPLACE overwrite
     cursor.execute("""
     CREATE TRIGGER IF NOT EXISTS audit_events_no_update
     BEFORE UPDATE ON audit_events
@@ -209,7 +213,16 @@ def create_triggers(conn: sqlite3.Connection) -> None:
     END
     """)
 
-    # FTS5 triggers: keep messages_fts synchronized with messages table
+    cursor.execute("""
+    CREATE TRIGGER IF NOT EXISTS audit_events_no_replace
+    BEFORE INSERT ON audit_events
+    WHEN EXISTS (SELECT 1 FROM audit_events WHERE id = NEW.id)
+    BEGIN
+        SELECT RAISE(ABORT, 'audit_events is immutable');
+    END
+    """)
+
+    # FTS5 external-content triggers (official SQLite FTS5 delete-command syntax)
     cursor.execute("""
     CREATE TRIGGER IF NOT EXISTS messages_ai
     AFTER INSERT ON messages
@@ -223,7 +236,8 @@ def create_triggers(conn: sqlite3.Connection) -> None:
     CREATE TRIGGER IF NOT EXISTS messages_ad
     AFTER DELETE ON messages
     BEGIN
-        DELETE FROM messages_fts WHERE rowid = old.rowid;
+        INSERT INTO messages_fts(messages_fts, rowid, content_text, workspace_id, session_id)
+        VALUES ('delete', old.rowid, old.content_text, old.workspace_id, old.session_id);
     END
     """)
 
@@ -231,8 +245,10 @@ def create_triggers(conn: sqlite3.Connection) -> None:
     CREATE TRIGGER IF NOT EXISTS messages_au
     AFTER UPDATE ON messages
     BEGIN
-        UPDATE messages_fts SET content_text = new.content_text
-        WHERE rowid = new.rowid;
+        INSERT INTO messages_fts(messages_fts, rowid, content_text, workspace_id, session_id)
+        VALUES ('delete', old.rowid, old.content_text, old.workspace_id, old.session_id);
+        INSERT INTO messages_fts(rowid, content_text, workspace_id, session_id)
+        VALUES (new.rowid, new.content_text, new.workspace_id, new.session_id);
     END
     """)
 

@@ -47,7 +47,7 @@ class WorkspaceRecord:
     browser_profile_path: str
     memory_namespace: str
     default_model_group: str = "main"
-    status: Literal["active", "archived", "wiped"] = "active"
+    status: Literal["active", "archived", "wiping", "wiped"] = "active"
     created_at: float = 0.0
 
 
