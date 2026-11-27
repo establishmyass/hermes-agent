@@ -40,7 +40,7 @@ type Config struct {
 	Label        string            `json:"tier1_container_label"`
 	Presets      map[string]Preset `json:"tier1_preset_scripts"`
 	Proxy        []string          `json:"proxy_reload_command"`
-	tier1Key     []byte
+	principalKey []byte
 }
 
 func Load(path string, insecure bool) (*Config, error) {
@@ -59,12 +59,12 @@ func Load(path string, insecure bool) (*Config, error) {
 		if !filepath.IsAbs(path) || filepath.Clean(path) != path || (!insecure && filepath.Dir(path) != "/etc/agent-broker") {
 			return nil, errors.New("expected tier1_hmac_key_file under /etc/agent-broker")
 		}
-		c.tier1Key, err = readHostFile(path, insecure, 32)
+		c.principalKey, err = readHostFile(path, insecure, 32)
 		if err != nil {
 			return nil, err
 		}
-		if len(c.tier1Key) != 32 {
-			return nil, errors.New("Tier 1 requires a 32-byte HMAC key")
+		if len(c.principalKey) != 32 {
+			return nil, errors.New("principal tokens require a 32-byte HMAC key")
 		}
 	}
 	if insecure {
@@ -264,7 +264,7 @@ func (c *Config) Authorize(name string, p Params, requestID json.RawMessage, tok
 			}
 		}
 	}
-	if m.Tier == 1 && !c.validOwnerToken(token, requestID, name, p) {
+	if !c.validPrincipalToken(token, requestID, name, p) {
 		return ErrDenied
 	}
 	if name == "audit.tail" && (p.Lines < 1 || p.Lines > 200) {

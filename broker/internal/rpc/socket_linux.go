@@ -15,14 +15,51 @@ import (
 
 type Listener struct {
 	*net.UnixListener
-	dir   *os.File
+	lock  *os.File
 	path  string
 	inode os.FileInfo
 	once  sync.Once
 	err   error
 }
 
-func Listen(path string, gid int) (*Listener, error) {
+// Keep the lock inode stable across restarts and outside the published socket tree.
+func startupLock(path, socketDir string) (*os.File, error) {
+	parent := filepath.Dir(path)
+	rel, err := filepath.Rel(socketDir, path)
+	if err != nil || filepath.Clean(path) != path || filepath.IsLocal(rel) {
+		return nil, errors.New("startup lock must be outside the socket directory")
+	}
+	if err := policy.CheckHostDir(parent, os.Geteuid()); err != nil {
+		return nil, err
+	}
+	st, err := os.Lstat(parent)
+	if err != nil {
+		return nil, err
+	}
+	if st.Mode().Perm() != 0700 || int(st.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() {
+		return nil, errors.New("startup lock requires a broker-owned 0700 directory")
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
+	if err != nil {
+		return nil, err
+	}
+	st, err = f.Stat()
+	if err == nil {
+		stat := st.Sys().(*syscall.Stat_t)
+		if !st.Mode().IsRegular() || st.Mode().Perm() != 0600 || int(stat.Uid) != os.Geteuid() || stat.Nlink != 1 {
+			err = errors.New("unsafe startup lock file")
+		} else {
+			err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		}
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func Listen(path string, gid int, lockPath string) (*Listener, error) {
 	parent := filepath.Dir(path)
 	if filepath.Clean(path) != path || len(path) >= 108 || gid < 0 || uint64(gid) >= 1<<32-1 {
 		return nil, errors.New("invalid Unix socket path or GID")
@@ -30,20 +67,21 @@ func Listen(path string, gid int) (*Listener, error) {
 	if err := policy.CheckHostDir(parent, os.Geteuid()); err != nil {
 		return nil, err
 	}
-	dir, err := os.Open(parent)
+	lock, err := startupLock(lockPath, parent)
 	if err != nil {
 		return nil, err
 	}
 	ready := false
 	defer func() {
 		if !ready {
-			dir.Close()
+			lock.Close()
 		}
 	}()
-	// Serialize startup, stale-socket replacement and cleanup in this runtime directory.
-	if err = syscall.Flock(int(dir.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	dir, err := os.Open(parent)
+	if err != nil {
 		return nil, err
 	}
+	defer dir.Close()
 	old, err := os.Lstat(path)
 	if err == nil {
 		if old.Mode()&os.ModeSocket == 0 || int(old.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() {
@@ -97,7 +135,7 @@ func Listen(path string, gid int) (*Listener, error) {
 		return nil, err
 	}
 	ready = true
-	return &Listener{UnixListener: ln, dir: dir, path: path, inode: st}, nil
+	return &Listener{UnixListener: ln, lock: lock, path: path, inode: st}, nil
 }
 
 func (l *Listener) Close() error {
@@ -106,7 +144,7 @@ func (l *Listener) Close() error {
 		if st, err := os.Lstat(l.path); err == nil && os.SameFile(st, l.inode) {
 			l.err = errors.Join(l.err, os.Remove(l.path))
 		}
-		l.err = errors.Join(l.err, l.dir.Close())
+		l.err = errors.Join(l.err, l.lock.Close())
 	})
 	return l.err
 }

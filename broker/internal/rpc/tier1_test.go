@@ -2,9 +2,11 @@ package rpc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,15 +21,15 @@ func TestTier1CredentialScope(t *testing.T) {
 	base := map[string]any{"actor_user_id": "operator", "actor_role": "owner", "workspace_id": "ops", "preset_name": "check", "args": []string{"first", "second"}}
 	const method = "script.run"
 	now := time.Now().Unix()
-	valid := ownerToken(f.key, "1", method, base, now+60)
+	valid := principalToken(f.key, "1", method, base, now+60)
 	for _, tc := range []struct {
 		name, token string
 		id          int
 		change      map[string]any
 	}{
-		{"bare owner", "", 1, nil}, {"malformed", "junk", 1, nil}, {"invalid signature", ownerToken(make([]byte, 32), "1", method, base, now+60), 1, nil},
-		{"expired", ownerToken(f.key, "1", method, base, now-1), 1, nil}, {"long lived", ownerToken(f.key, "1", method, base, now+3600), 1, nil},
-		{"other method", ownerToken(f.key, "1", "proxy.reload", base, now+60), 1, nil}, {"other request", valid, 2, nil},
+		{"bare owner", "", 1, nil}, {"malformed", "junk", 1, nil}, {"invalid signature", principalToken(make([]byte, 32), "1", method, base, now+60), 1, nil},
+		{"expired", principalToken(f.key, "1", method, base, now-1), 1, nil}, {"long lived", principalToken(f.key, "1", method, base, now+3600), 1, nil},
+		{"other method", principalToken(f.key, "1", "proxy.reload", base, now+60), 1, nil}, {"other request", valid, 2, nil},
 		{"other actor", valid, 1, map[string]any{"actor_user_id": "someone"}}, {"other workspace", valid, 1, map[string]any{"workspace_id": "other"}},
 		{"member", valid, 1, map[string]any{"actor_role": "member"}}, {"changed arguments", valid, 1, map[string]any{"args": []string{"second", "first"}}},
 	} {
@@ -35,7 +37,7 @@ func TestTier1CredentialScope(t *testing.T) {
 			p := maps.Clone(base)
 			maps.Copy(p, tc.change)
 			if tc.token != "" {
-				p["tier1_owner_token"] = tc.token
+				p["principal_token"] = tc.token
 			}
 			c.send(t, tc.id, method, p, policyDenied)
 			if f.runner.count() != 0 {
@@ -43,7 +45,7 @@ func TestTier1CredentialScope(t *testing.T) {
 			}
 		})
 	}
-	base["tier1_owner_token"] = valid
+	base["principal_token"] = valid
 	c.send(t, 1, method, base, 0)
 	if f.runner.count() != 1 {
 		t.Fatal("missing authorized call")
@@ -56,7 +58,7 @@ func TestUnconfiguredTier1KeyDeniesSignedOwner(t *testing.T) {
 		s.Handler.Policy = &policy.Config{PeerUIDs: peers.PeerUIDs, PeerGIDs: peers.PeerGIDs, Units: peers.Units}
 	})
 	p := map[string]any{"actor_user_id": "usr", "actor_role": "owner", "workspace_id": "ws", "unit": "fixture.service"}
-	p["tier1_owner_token"] = ownerToken(f.key, "1", "systemd.restart", p, time.Now().Unix()+60)
+	p["principal_token"] = principalToken(f.key, "1", "systemd.restart", p, time.Now().Unix()+60)
 	f.connect(t).send(t, 1, "systemd.restart", p, policyDenied)
 	if f.runner.count() != 0 {
 		t.Fatal("mutation dispatched without a host key")
@@ -85,7 +87,7 @@ func TestMutationJournalOrderAndOutcome(t *testing.T) {
 			})
 			f := setup(t, KernelPeer{}, 500*time.Millisecond, 1, host, func(s *Server) { journal = s.Handler.Audit.(*audit.Log) })
 			params := map[string]any{"actor_user_id": "operator", "actor_role": "owner", "workspace_id": "ws", "unit": "fixture.service"}
-			params["tier1_owner_token"] = ownerToken(f.key, "83", "systemd.restart", params, time.Now().Unix()+60)
+			params["principal_token"] = principalToken(f.key, "83", "systemd.restart", params, time.Now().Unix()+60)
 			code := 0
 			decision := "completed"
 			if outcome != "completed" {
@@ -107,11 +109,12 @@ func TestMutationJournalOrderAndOutcome(t *testing.T) {
 
 type stalledJournal struct {
 	Journal
+	blockID                    string
 	started, release, finished chan struct{}
 }
 
 func (j *stalledJournal) Append(e audit.Event) error {
-	if e.RequestID == "" {
+	if e.RequestID == j.blockID {
 		defer close(j.finished)
 		close(j.started)
 		<-j.release
@@ -154,13 +157,88 @@ func TestBlockedJournalBoundsRejectionsAndRequests(t *testing.T) {
 		t.Fatal("accept waited for rejection audit")
 	}
 	p := map[string]any{"actor_role": "owner", "actor_user_id": "operator", "workspace_id": "ws", "unit": "fixture.service"}
-	p["tier1_owner_token"] = ownerToken(f.key, "1", "systemd.restart", p, time.Now().Unix()+60)
+	p["principal_token"] = principalToken(f.key, "1", "systemd.restart", p, time.Now().Unix()+60)
 	allowed.send(t, 1, "systemd.restart", p, internalError)
-	rejected.reply(t, internalError)
+	rejected.reply(t, policyDenied)
 	if elapsed := time.Since(start); elapsed > budget+100*time.Millisecond {
 		t.Fatalf("request exceeded deadline: %v", elapsed)
 	}
 	if f.runner.count() != 0 {
 		t.Fatal("mutation ran with stalled journal")
+	}
+}
+
+func TestTier0PrincipalScope(t *testing.T) {
+	f := setup(t, KernelPeer{}, 3*time.Second, 2, nil)
+	c := f.connect(t)
+	for _, method := range []string{"host.metrics", "systemd.status", "systemd.logs", "container.list", "container.logs", "audit.tail"} {
+		p := map[string]any{"actor_user_id": "usr_granted", "actor_role": "owner", "workspace_id": "ws"}
+		switch method {
+		case "systemd.status", "systemd.logs":
+			p["unit"] = "fixture.service"
+		case "container.logs":
+			p["id"] = "web"
+		}
+		c.send(t, 1, method, p, policyDenied)
+	}
+	const method = "systemd.logs"
+	p := map[string]any{"actor_user_id": "usr_granted", "actor_role": "member", "workspace_id": "ws", "unit": "fixture.service", "max_lines": 10}
+	exp := time.Now().Unix() + 60
+	valid := principalToken(f.key, "1", method, p, exp)
+	for _, token := range []any{123, "bad.mac", principalToken(make([]byte, 32), "1", method, p, exp),
+		principalToken(f.key, "1", method, p, exp-65), principalToken(f.key, "1", method, p, exp+120),
+		principalToken(f.key, "2", method, p, exp), principalToken(f.key, "1", "systemd.status", p, exp)} {
+		p["principal_token"] = token
+		c.send(t, 1, method, p, policyDenied)
+	}
+	p["principal_token"] = valid
+	for k, v := range map[string]any{"actor_role": "owner", "workspace_id": "other", "unit": "other.service", "max_lines": 11} {
+		changed := maps.Clone(p)
+		changed[k] = v
+		c.send(t, 1, method, changed, policyDenied)
+	}
+	if f.runner.count() != 0 {
+		t.Fatal("unsigned or mismatched request reached the host")
+	}
+	c.send(t, 1, method, p, 0)
+}
+
+func TestStalledWriterRetainsDeniedRequest(t *testing.T) {
+	j := &stalledJournal{blockID: "1", started: make(chan struct{}), release: make(chan struct{}), finished: make(chan struct{})}
+	f := setup(t, KernelPeer{}, 400*time.Millisecond, 4, nil, func(s *Server) {
+		s.Handler.admissions = make(chan struct{}, 2)
+		j.Journal = s.Handler.Audit
+		s.Handler.Audit = j
+	})
+	release := sync.OnceFunc(func() { close(j.release) })
+	defer release()
+	first := f.connect(t)
+	p := map[string]any{"actor_user_id": "usr", "actor_role": "owner", "workspace_id": "ws", "unit": "fixture.service"}
+	p["principal_token"] = principalToken(f.key, "1", "systemd.logs", p, time.Now().Unix()+60)
+	if err := json.NewEncoder(first.Conn).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "systemd.logs", "params": p}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-j.started:
+	case <-time.After(time.Second):
+		t.Fatal("writer did not stall")
+	}
+	second := f.connect(t)
+	second.send(t, 2, "host.metrics", map[string]any{"actor_user_id": "usr", "actor_role": "owner", "workspace_id": "ws"}, policyDenied)
+	first.reply(t, internalError)
+	// Both responses timed out but both audit reservations are still occupied.
+	f.connect(t).reply(t, rateLimited)
+	if _, err := second.Write([]byte("{}\n")); err != nil {
+		t.Fatal(err)
+	}
+	second.reply(t, rateLimited)
+	first.Close()
+	second.Close()
+	release()
+	f.end()
+	got, err := f.log.Tail(context.Background(), 3, audit.MaxTailBytes)
+	if err != nil || !got.ChainOK || len(got.Entries) != 2 || got.Entries[0].RequestID != "1" || got.Entries[0].Decision != "allow" || got.Entries[0].ErrorCode != 0 ||
+		got.Entries[1].RequestID != "2" || got.Entries[1].Decision != "deny" || got.Entries[1].ErrorCode != policyDenied {
+		t.Fatalf("audit after writer recovery = %+v, %v", got, err)
 	}
 }

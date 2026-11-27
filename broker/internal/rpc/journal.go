@@ -2,6 +2,7 @@ package rpc
 
 import (
 	"context"
+	"log"
 
 	"agent-broker/internal/audit"
 	"agent-broker/internal/policy"
@@ -13,7 +14,57 @@ type Journal interface {
 }
 
 func NewHandler(p *policy.Config, ops Operations, j Journal) *Handler {
-	return &Handler{Policy: p, Ops: ops, Audit: j, writer: make(chan struct{}, 1), reader: make(chan struct{}, 1)}
+	return &Handler{Policy: p, Ops: ops, Audit: j, writer: make(chan struct{}, 1), reader: make(chan struct{}, 1), admissions: make(chan struct{}, 128)}
+}
+
+// Reserve one eventual outcome before reading a request or checking peer policy.
+func (h *Handler) admit(ctx context.Context) *call {
+	select {
+	case h.admissions <- struct{}{}:
+		h.pending.Add(1)
+		return &call{h: h, ctx: ctx, event: audit.Event{Tier: -1}}
+	default:
+		return nil
+	}
+}
+
+func (h *Handler) release() {
+	<-h.admissions
+	h.pending.Done()
+}
+
+func (h *Handler) append(event audit.Event) error {
+	err := h.Audit.Append(event)
+	if err != nil {
+		log.Printf("audit append failed: %v", err)
+	}
+	return err
+}
+
+// Only the response wait expires. The append owns the reservation until the
+// writer returns, so even a deadline during an fsync leaves a bounded backlog.
+func (c *call) finish(decision string, code int, resp Response) Response {
+	c.event.Decision, c.event.ErrorCode = decision, code
+	done := make(chan error, 1)
+	go func() {
+		c.h.writer <- struct{}{}
+		err := c.h.append(c.event)
+		<-c.h.writer
+		c.h.release()
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			return resp
+		}
+	case <-c.ctx.Done():
+		// A known denial is final; its reserved append still runs.
+		if decision == "deny" {
+			return resp
+		}
+	}
+	return Response{Version: "2.0", ID: c.id, Error: &Error{internalError, "Audit unavailable"}}
 }
 
 // File I/O (including fsync) cannot be canceled. Keep its slot until the actual

@@ -17,6 +17,7 @@ import (
 
 func run() error {
 	socket := flag.String("socket", "/run/agent-broker/broker.sock", "Unix socket in a host-owned directory")
+	lock := flag.String("lock-file", "/run/agent-broker-lock/broker.lock", "startup lock in an unmounted broker-owned 0700 directory")
 	gid := flag.Int("socket-gid", os.Getegid(), "socket group ID")
 	path := flag.String("policy", "/etc/agent-broker/policy.yaml", "host policy (JSON subset of YAML)")
 	insecure := flag.Bool("dev-insecure-policy", false, "allow a test policy with insecure ownership or mode")
@@ -40,7 +41,7 @@ func run() error {
 	defer journal.Close()
 	ctx, done := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer done()
-	ln, err := rpc.Listen(*socket, *gid)
+	ln, err := rpc.Listen(*socket, *gid, *lock)
 	if err != nil {
 		return err
 	}

@@ -5,8 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log"
 	"slices"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -34,6 +34,8 @@ type Handler struct {
 	Ops            Operations
 	Audit          Journal
 	writer, reader chan struct{}
+	admissions     chan struct{}
+	pending        sync.WaitGroup
 }
 
 type Error struct {
@@ -41,10 +43,11 @@ type Error struct {
 	Message string `json:"message"`
 }
 type Response struct {
-	Version string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id"`
-	Result  any             `json:"result,omitempty"`
-	Error   *Error          `json:"error,omitempty"`
+	Version  string          `json:"jsonrpc"`
+	ID       json.RawMessage `json:"id"`
+	Result   any             `json:"result,omitempty"`
+	Error    *Error          `json:"error,omitempty"`
+	logFrame bool
 }
 type call struct {
 	id        json.RawMessage
@@ -54,22 +57,6 @@ type call struct {
 	executing bool
 }
 
-func (h *Handler) begin(ctx context.Context) call {
-	return call{h: h, ctx: ctx, event: audit.Event{Tier: -1}}
-}
-
-func (c *call) journal(decision string, code int) bool {
-	c.event.Decision, c.event.ErrorCode = decision, code
-	event := c.event
-	_, err := waitForIO(c.ctx, c.h.writer, func() (struct{}, error) {
-		err := c.h.Audit.Append(event)
-		if err != nil {
-			log.Printf("audit append failed: %v", err)
-		}
-		return struct{}{}, err
-	})
-	return err == nil
-}
 func (c *call) fail(code int, message string) Response {
 	decision := "deny"
 	if code == internalError {
@@ -78,15 +65,7 @@ func (c *call) fail(code int, message string) Response {
 	if c.executing {
 		decision = "failed"
 	}
-	if !c.journal(decision, code) {
-		code, message = internalError, "Audit unavailable"
-	}
-	return Response{Version: "2.0", ID: c.id, Error: &Error{code, message}}
-}
-
-func (h *Handler) reject(ctx context.Context, code int, message string) Response {
-	c := h.begin(ctx)
-	return c.fail(code, message)
+	return c.finish(decision, code, Response{Version: "2.0", ID: c.id, Error: &Error{code, message}})
 }
 
 // Parse the two flat wire objects with exact, unique field names. The size
@@ -199,8 +178,8 @@ func params(fields map[string]json.RawMessage, m policy.Method, p *policy.Params
 	return true
 }
 
-func (h *Handler) Handle(ctx context.Context, frame []byte) Response {
-	c := h.begin(ctx)
+func (c *call) handle(frame []byte) Response {
+	h, ctx := c.h, c.ctx
 	if !utf8.Valid(frame) || !json.Valid(frame) {
 		return c.fail(parseError, "Parse error")
 	}
@@ -248,10 +227,10 @@ func (h *Handler) Handle(ctx context.Context, frame []byte) Response {
 	if m.Tier == 2 {
 		return c.fail(approvalRequired, "APPROVAL_REQUIRED")
 	}
-	var token string
-	if m.Tier == 1 {
-		token = str(fields["tier1_owner_token"])
-		delete(fields, "tier1_owner_token")
+	token := str(fields["principal_token"])
+	delete(fields, "principal_token")
+	if ok && token == "" {
+		return c.fail(policyDenied, "POLICY_DENIED")
 	}
 	if !ok || !params(fields, m, &p) {
 		return c.fail(invalidParams, "Invalid params")
@@ -283,8 +262,14 @@ func (h *Handler) Handle(ctx context.Context, frame []byte) Response {
 				return c.fail(internalError, "Request timed out")
 			}
 			// Refuse to start a mutation until its authorization is durable.
-			if m.Tier == 1 && !c.journal("allow", 0) {
-				return Response{Version: "2.0", ID: id, Error: &Error{internalError, "Audit unavailable"}}
+			if m.Tier == 1 {
+				auth := c.event
+				auth.Decision = "allow"
+				if _, err := waitForIO(actionCtx, h.writer, func() (struct{}, error) {
+					return struct{}{}, h.append(auth)
+				}); err != nil {
+					return c.fail(internalError, "Audit unavailable")
+				}
 			}
 			c.executing = m.Tier == 1
 			if err = actionCtx.Err(); err == nil {
@@ -305,8 +290,5 @@ func (h *Handler) Handle(ctx context.Context, frame []byte) Response {
 	if c.executing {
 		decision = "completed"
 	}
-	if !c.journal(decision, 0) {
-		return Response{Version: "2.0", ID: id, Error: &Error{internalError, "Audit unavailable"}}
-	}
-	return Response{Version: "2.0", ID: id, Result: result}
+	return c.finish(decision, 0, Response{Version: "2.0", ID: id, Result: result, logFrame: name == "systemd.logs" || name == "container.logs"})
 }

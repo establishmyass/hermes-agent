@@ -13,8 +13,10 @@ User=broker
 Group=agent-container
 SupplementaryGroups=systemd-journal
 ExecStart=/usr/local/sbin/agent-broker
-RuntimeDirectory=agent-broker
-RuntimeDirectoryMode=0750
+RuntimeDirectory=agent-broker agent-broker-lock
+RuntimeDirectoryMode=0700
+# Only the socket directory is shared with the container.
+ExecStartPre=/usr/bin/chmod 0750 /run/agent-broker
 # A running container pins this directory across broker stops and starts.
 RuntimeDirectoryPreserve=yes
 LogsDirectory=agent-broker

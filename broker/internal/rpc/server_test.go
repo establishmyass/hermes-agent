@@ -67,6 +67,23 @@ func setup(t *testing.T, peers PeerChecker, timeout time.Duration, limit int, ov
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { l.Close() })
+	c, key := fixturePolicy(t)
+	r := new(fixtureRunner)
+	host, _ := ops.New(c, r, "docker")
+	if override == nil {
+		override = host
+	}
+	path := filepath.Join(dir, "broker.sock")
+	server := Server{Handler: NewHandler(c, override, l), Peers: peers, Timeout: timeout, MaxConnections: limit}
+	for _, change := range configure {
+		change(&server)
+	}
+	return fixture{key: key, path: path, log: l, runner: r, end: serve(t, path, privateLockFile(t), server)}
+}
+
+func fixturePolicy(t *testing.T) (*policy.Config, []byte) {
+	t.Helper()
+	dir := t.TempDir()
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
 		t.Fatal(err)
@@ -86,22 +103,21 @@ func setup(t *testing.T, peers PeerChecker, timeout time.Duration, limit int, ov
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := new(fixtureRunner)
-	host, _ := ops.New(c, r, "docker")
-	if override == nil {
-		override = host
-	}
-	path := filepath.Join(dir, "broker.sock")
-	server := Server{Handler: NewHandler(c, override, l), Peers: peers, Timeout: timeout, MaxConnections: limit}
-	for _, change := range configure {
-		change(&server)
-	}
-	return fixture{key: key, path: path, log: l, runner: r, end: serve(t, path, server)}
+	return c, key
 }
 
-func serve(t *testing.T, path string, server Server) func() {
+func privateLockFile(t *testing.T) string {
 	t.Helper()
-	ln, err := Listen(path, os.Getgid())
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(dir, "broker.lock")
+}
+
+func serve(t *testing.T, path, lockPath string, server Server) func() {
+	t.Helper()
+	ln, err := Listen(path, os.Getgid(), lockPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,9 +180,13 @@ func (c client) send(t *testing.T, id int, method string, params map[string]any,
 	return resp
 }
 
-func ownerToken(key []byte, id, method string, params map[string]any, exp int64) string {
+func principalToken(key []byte, id, method string, params map[string]any, exp int64) string {
 	text := func(name string) string { v, _ := params[name].(string); return v }
-	scope := []string{"agent-broker/tier1/v1", fmt.Sprint(exp), id, method, text("actor_user_id"), text("workspace_id"), text("unit"), text("id"), text("preset_name")}
+	lines := 50
+	if v, ok := params["max_lines"].(int); ok {
+		lines = v
+	}
+	scope := []string{"agent-broker/principal/v1", fmt.Sprint(exp), id, method, text("actor_user_id"), text("actor_role"), text("workspace_id"), text("unit"), text("id"), text("preset_name"), fmt.Sprint(lines)}
 	args, _ := params["args"].([]string)
 	body, _ := json.Marshal(append(scope, args...))
 	mac := hmac.New(sha256.New, key)
@@ -185,9 +205,9 @@ func TestSocketPolicyAndAudit(t *testing.T) {
 		for k, v := range args {
 			params[k] = v
 		}
-		if m, _ := policy.Lookup(name); m.Tier == 1 {
-			if _, set := params["tier1_owner_token"]; !set {
-				params["tier1_owner_token"] = ownerToken(f.key, fmt.Sprint(id), name, params, time.Now().Unix()+60)
+		if m, _ := policy.Lookup(name); m.Tier < 2 {
+			if _, set := params["principal_token"]; !set {
+				params["principal_token"] = principalToken(f.key, fmt.Sprint(id), name, params, time.Now().Unix()+60)
 			}
 		}
 		before := f.runner.count()
@@ -201,7 +221,7 @@ func TestSocketPolicyAndAudit(t *testing.T) {
 			call(method, "owner", map[string]any{"unit": bad}, policyDenied, 0)
 		}
 	}
-	call("systemd.restart", "owner", map[string]any{"unit": "fixture.service", "tier1_owner_token": nil}, policyDenied, 0)
+	call("systemd.restart", "owner", map[string]any{"unit": "fixture.service", "principal_token": nil}, policyDenied, 0)
 	call("systemd.restart", "owner", map[string]any{"unit": "other.service"}, policyDenied, 0)
 	for _, role := range []string{"member", "viewer", ""} {
 		call("systemd.restart", role, map[string]any{"unit": "fixture.service"}, policyDenied, 0)
@@ -227,7 +247,9 @@ func TestSocketPolicyAndAudit(t *testing.T) {
 	call("systemd.restart", "owner", map[string]any{"unit": "fixture.service"}, 0, 1)
 	call("script.run", "owner", map[string]any{"preset_name": "check", "args": []string{"ok"}}, 0, 1)
 	id++
-	resp := c.send(t, id, "audit.tail", map[string]any{"actor_user_id": "usr", "actor_role": "owner", "workspace_id": "ws", "max_lines": 2}, 0)
+	p := map[string]any{"actor_user_id": "usr", "actor_role": "owner", "workspace_id": "ws", "max_lines": 2}
+	p["principal_token"] = principalToken(f.key, fmt.Sprint(id), "audit.tail", p, time.Now().Unix()+60)
+	resp := c.send(t, id, "audit.tail", p, 0)
 	result := resp.Result.(map[string]any)
 	if result["chain_ok"] != true || len(result["entries"].([]any)) != 2 {
 		t.Fatal(result)
@@ -355,7 +377,11 @@ func TestRequestTimeoutAndShutdownDrain(t *testing.T) {
 		}
 		f := setup(t, KernelPeer{}, timeout, 2, handler)
 		c := f.connect(t)
-		io.WriteString(c.Conn, `{"jsonrpc":"2.0","id":1,"method":"host.metrics","params":{"actor_user_id":"usr","actor_role":"owner","workspace_id":"ws"}}`+"\n")
+		p := map[string]any{"actor_user_id": "usr", "actor_role": "owner", "workspace_id": "ws"}
+		p["principal_token"] = principalToken(f.key, "1", "host.metrics", p, time.Now().Unix()+60)
+		if err := json.NewEncoder(c.Conn).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "host.metrics", "params": p}); err != nil {
+			t.Fatal(err)
+		}
 		select {
 		case <-entered:
 		case <-time.After(time.Second):
@@ -385,12 +411,13 @@ func TestRequestTimeoutAndShutdownDrain(t *testing.T) {
 }
 
 func TestSocketOwnershipAndSafeStaleReplacement(t *testing.T) {
+	lockPath := privateLockFile(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "broker.sock")
 	if err := os.Symlink("victim", path); err != nil {
 		t.Fatal(err)
 	}
-	if ln, err := Listen(path, os.Getgid()); err == nil {
+	if ln, err := Listen(path, os.Getgid(), lockPath); err == nil {
 		ln.Close()
 		t.Fatal("replaced symlink")
 	}
@@ -406,7 +433,7 @@ func TestSocketOwnershipAndSafeStaleReplacement(t *testing.T) {
 	}
 	stale.SetUnlinkOnClose(false)
 	stale.Close()
-	ln, err := Listen(path, os.Getgid())
+	ln, err := Listen(path, os.Getgid(), lockPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -415,7 +442,7 @@ func TestSocketOwnershipAndSafeStaleReplacement(t *testing.T) {
 	if err != nil || st.Mode().Perm() != 0660 || st.Mode()&os.ModeSocket == 0 {
 		t.Fatal(st, err)
 	}
-	if second, err := Listen(path, os.Getgid()); err == nil {
+	if second, err := Listen(path, os.Getgid(), lockPath); err == nil {
 		second.Close()
 		t.Fatal("replaced live socket")
 	}
@@ -429,7 +456,7 @@ func TestAuditFailurePreventsMutation(t *testing.T) {
 		t.Fatal(err)
 	}
 	params := map[string]any{"actor_user_id": "usr", "actor_role": "owner", "workspace_id": "ws", "unit": "fixture.service"}
-	params["tier1_owner_token"] = ownerToken(f.key, "1", "systemd.restart", params, time.Now().Unix()+60)
+	params["principal_token"] = principalToken(f.key, "1", "systemd.restart", params, time.Now().Unix()+60)
 	c.send(t, 1, "systemd.restart", params, internalError)
 	if f.runner.count() != 0 {
 		t.Fatal("executed with unavailable audit")
@@ -446,7 +473,10 @@ func TestAuditTailWireBudget(t *testing.T) {
 	}
 	c := f.connect(t)
 	id := strings.Repeat("<", 40)
-	err := json.NewEncoder(c.Conn).Encode(map[string]any{"jsonrpc": "2.0", "id": id, "method": "audit.tail", "params": map[string]any{"actor_user_id": "usr", "actor_role": "owner", "workspace_id": "ws", "max_lines": 200}})
+	rawID, _ := json.Marshal(id)
+	p := map[string]any{"actor_user_id": "usr", "actor_role": "owner", "workspace_id": "ws", "max_lines": 200}
+	p["principal_token"] = principalToken(f.key, string(rawID), "audit.tail", p, time.Now().Unix()+60)
+	err := json.NewEncoder(c.Conn).Encode(map[string]any{"jsonrpc": "2.0", "id": id, "method": "audit.tail", "params": p})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -477,5 +507,54 @@ func TestAuditTailWireBudget(t *testing.T) {
 		if row.Seq != uint64(201-len(rows)+i) || row.Target != "web<&>.service" || i > 0 && row.PrevHash != rows[i-1].Hash {
 			t.Fatal(row)
 		}
+	}
+}
+
+func TestLogNDJSONBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name, text    string
+		wantTruncated bool
+	}{
+		{"fits", strings.Repeat("<", 11*1024) + "\"界", false},
+		{"overflows", strings.Repeat("<\"界\x00", 10000), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			host := testOps(func(context.Context, string, policy.Params) (ops.Action, error) {
+				return func(context.Context) (any, error) { return ops.Output{Text: tc.text}, nil }, nil
+			})
+			f := setup(t, KernelPeer{}, 2*time.Second, 1, host)
+			c := f.connect(t)
+			id := strings.Repeat("界", 84)
+			rawID, _ := json.Marshal(id)
+			for _, method := range []string{"systemd.logs", "container.logs"} {
+				p := map[string]any{"actor_user_id": "usr_granted", "actor_role": "member", "workspace_id": "ws"}
+				if method == "systemd.logs" {
+					p["unit"] = "fixture.service"
+				} else {
+					p["id"] = "web"
+				}
+				p["principal_token"] = principalToken(f.key, string(rawID), method, p, time.Now().Unix()+60)
+				if err := json.NewEncoder(c.Conn).Encode(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": p}); err != nil {
+					t.Fatal(err)
+				}
+				c.SetReadDeadline(time.Now().Add(2 * time.Second))
+				line, err := c.reader.ReadBytes('\n')
+				if err != nil {
+					t.Fatal(err)
+				}
+				var resp struct {
+					ID     string
+					Result ops.Output
+				}
+				if err := json.Unmarshal(line, &resp); err != nil {
+					t.Fatal(err)
+				}
+				out := resp.Result
+				if resp.ID != id || len(line) > 65536 || !bytes.Contains(line, []byte("<")) || out.Truncated != tc.wantTruncated ||
+					out.Text == "" || (tc.wantTruncated && len(line) < 65536-6) || !strings.HasPrefix(tc.text, out.Text) || (out.Text != tc.text) != tc.wantTruncated {
+					t.Fatalf("%s wrote %d bytes, output %d bytes, truncated=%t", method, len(line), len(out.Text), out.Truncated)
+				}
+			}
+		})
 	}
 }
