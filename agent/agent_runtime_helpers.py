@@ -723,9 +723,6 @@ def _rebuild_primary_client(agent, rt: dict[str, Any], *, reason: str) -> None:
         # factory so the restored facade keeps the reference_callback relay wired at init — a bare
         # MoAClient() would silently stop emitting moa.reference/moa.aggregating display events (#53802).
         agent._anthropic_client = None
-    elif agent.provider == "bedrock" and agent.api_mode in ("anthropic_messages", "bedrock_converse"):
-        from agent.bedrock_adapter import bind_bedrock_runtime
-        bind_bedrock_runtime(agent, agent.base_url, agent.api_mode)
     elif agent.api_mode == "anthropic_messages":
         _build_anthropic_client_from_runtime(agent, rt)
     else:
@@ -1157,7 +1154,10 @@ def _direct_native_anthropic_tool_cache_capability(
     """Return whether this resolved destination accepts native tool markers."""
     eff_base_url = base_url if base_url is not None else (agent.base_url or "")
     eff_api_mode = api_mode if api_mode is not None else (agent.api_mode or "")
-    return eff_api_mode == "anthropic_messages" and base_url_hostname(eff_base_url) == "api.anthropic.com"
+    native = eff_api_mode == "anthropic_messages" or (
+        eff_api_mode == "four_wire" and (provider or agent.provider) == "anthropic"
+    )
+    return native and base_url_hostname(eff_base_url) == "api.anthropic.com"
 
 
 # The cache_ttl tiers accepted by config; mirrored by agent_init's live-agent snapshot.
@@ -1212,6 +1212,7 @@ def plan_cache_sections_for_destination(
     messages: list, tools: Optional[list], *, provider: str, base_url: str, api_mode: str,
     model: str, cache_disabled: Optional[bool] = None, cache_ttl: Optional[str] = None,
     cache_ttl_auto: bool = False, static_system_prefix: Optional[str] = None,
+    session_system_prompt: Optional[str] = None,
 ) -> tuple[list, list]:
     """Plan request-local cache sections for one resolved destination (MoA / auxiliary senders):
     stripped copies (non-caching route) or a ``build_prompt_cache_plan`` layout; never mutates
@@ -1241,6 +1242,7 @@ def plan_cache_sections_for_destination(
         cache_ttl=effective_cache_ttl(cache_ttl, provider=provider, model=model, base_url=base_url, auto=cache_ttl_auto),
         native_anthropic=native_layout,
         static_system_prefix=static_system_prefix if isinstance(static_system_prefix, str) else None,
+        session_system_prompt=session_system_prompt,
         direct_native_tool_cache=_direct_native_anthropic_tool_cache_capability(stub, **dest),
         # LiteLLM-style envelope routes forward part-level markers into tool_result.content[] →
         # non-retryable 400.
@@ -1340,6 +1342,10 @@ def anthropic_prompt_cache_policy(
     eff_base_url = base_url if base_url is not None else (agent.base_url or "")
     eff_api_mode = api_mode if api_mode is not None else (agent.api_mode or "")
     eff_model = (model if model is not None else agent.model) or ""
+    if eff_api_mode == "four_wire":
+        if eff_provider != "anthropic":
+            return False, False
+        eff_api_mode = "anthropic_messages"
     if eff_provider.strip().lower() == "moa":
         return _moa_aggregator_cache_policy(agent, eff_model)
     if isinstance(eff_model, dict):
@@ -1575,15 +1581,6 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
     # gets its OWN fresh ``httpx.Client`` whose lifetime is tied to the OpenAI client it is passed to. When
     # the OpenAI client is closed (rebuild, teardown, credential rotation), the paired ``httpx.Client``
     # closes with it, and the next call constructs a fresh one — no stale closed transport can be reused.
-    # Bedrock Mantle: the ``aws-sdk`` placeholder is a sentinel for IAM-chain auth, not a bearer token.
-    # Every rebuild from bare ``{api_key, base_url}`` kwargs (switch_model, fallback restore, credential
-    # rotation, request-scoped clients) must reinstall the SigV4 http_client or Mantle answers 401.
-    if "bedrock-mantle." in str(client_kwargs.get("base_url") or ""):
-        from agent.bedrock_adapter import configure_bedrock_openai_client_kwargs
-        timeout = client_kwargs.get("timeout")
-        configure_bedrock_openai_client_kwargs(
-            client_kwargs, timeout=timeout if isinstance(timeout, (int, float)) else None,
-        )
     if "http_client" not in client_kwargs:
         keepalive_http = agent._build_keepalive_http_client(client_kwargs.get("base_url", ""), verify=httpx_verify)
         if keepalive_http is not None:
@@ -1598,13 +1595,6 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
     # keeps SDK retries because it is NOT wrapped by the conversation loop.
     client_kwargs.setdefault("max_retries", 0)
     _ensure_route_client_headers(client_kwargs, str(getattr(agent, "provider", "") or ""))
-    # All primary construction and recovery paths must identify Hermes to the official Codex
-    # endpoint, including snapshots with custom header overrides.
-    from agent.codex_headers import apply_required_codex_headers
-    apply_required_codex_headers(
-        client_kwargs, access_token=client_kwargs.get("api_key", ""),
-        base_url=str(client_kwargs.get("base_url", "")),
-    )
     # ``process_bootstrap.OpenAI`` is a lazy SDK proxy; resolved at call time so tests can patch it.
     from agent import process_bootstrap
     client = process_bootstrap.OpenAI(**client_kwargs)
@@ -1717,12 +1707,6 @@ def _build_switched_client(agent, new_provider, api_key, base_url, api_mode, new
         # is applied inside the fan-out. The binder pins api_mode so the loop never dispatches
         # client.responses.create against the facade (same pins as agent_init / fallback).
         bind_moa_runtime(agent, agent.model, api_key)
-        return
-    if new_provider == "bedrock" and api_mode in ("anthropic_messages", "bedrock_converse"):
-        # Non-Mantle Bedrock wires authenticate through boto3, never through the generic
-        # Anthropic/OpenAI builders (which would ship the ``aws-sdk`` sentinel as a credential).
-        from agent.bedrock_adapter import bind_bedrock_runtime
-        bind_bedrock_runtime(agent, base_url or agent.base_url, api_mode)
         return
     if api_mode == "anthropic_messages":
         from agent.anthropic_adapter import build_anthropic_client
@@ -1947,6 +1931,8 @@ def switch_model(
     compressor). Mirrors ``_try_activate_fallback()`` but also updates ``_primary_runtime`` so
     the change persists across turns. A failed swap/rebuild rolls back to the pre-switch
     snapshot and re-raises (callers catch)."""
+    from hermes_cli.providers import check_builtin_route
+    check_builtin_route(new_provider, api_mode)
     old_model = agent.model
     old_provider = agent.provider
     # ── Reload credential pool for the new provider (issue #52727) ── Without this,
@@ -2803,7 +2789,7 @@ def looks_like_codex_intermediate_ack(
         return True
     # ``user_message`` may be a multi-part content list (vision via the OpenAI-compat server); a
     # list survives ``or ""`` and ``.strip()`` raises, so flatten first.
-    from agent.codex_responses_adapter import _summarize_user_message_for_log
+    from agent.transports.responses.conversion import _summarize_user_message_for_log
     user_text = _summarize_user_message_for_log(user_message).strip().lower()
     return (
         any(marker in user_text for marker in _ACK_WORKSPACE_MARKERS)
@@ -2842,7 +2828,7 @@ def looks_like_degenerate_final(text: str, user_message: Any = None) -> bool:
         return True
     if not any(ch.isalpha() for ch in t) or any(ch.isascii() and ch.isalnum() for ch in t):
         return False
-    from agent.codex_responses_adapter import _summarize_user_message_for_log
+    from agent.transports.responses.conversion import _summarize_user_message_for_log
     user_text = _summarize_user_message_for_log(user_message) if user_message else ""
     return not any(ch.isalpha() and not ch.isascii() for ch in user_text)
 

@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import os
 import sqlite3
+import stat
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from threading import RLock
 from typing import Protocol
@@ -29,6 +33,65 @@ class FernetCipher:
         return self._fernet.decrypt(ciphertext.encode("ascii")).decode()
 
 
+def load_master_key_file(
+    path: str | Path, *, workspace_roots: Iterable[str | Path] = ()
+) -> bytes:
+    """Read a private regular key file outside the supplied workspaces."""
+    path = Path(path).absolute()
+    resolved = path.parent.resolve(strict=True) / path.name
+    for root in workspace_roots:
+        root = Path(root)
+        if path.is_relative_to(root.absolute()) or resolved.is_relative_to(
+            root.resolve()
+        ):
+            raise PermissionError("The master key must be outside all workspaces")
+    try:
+        fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PermissionError("The master key cannot be a symlink") from None
+        raise
+    with os.fdopen(fd, "rb") as keyfile:
+        mode = os.fstat(fd).st_mode
+        if not stat.S_ISREG(mode) or stat.S_IMODE(mode) & ~0o600:
+            raise PermissionError("The master key must be a private regular file")
+        return keyfile.read().strip()
+
+
+def _prepare_database(path: Path) -> None:
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        pass
+    else:
+        try:
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+    # SQLite's POSIX VFS creates journal, WAL and SHM files with the database's mode.
+    # Avoid opening existing files here: closing a second fd can release SQLite's locks.
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        try:
+            mode = Path(str(path) + suffix).lstat().st_mode
+        except FileNotFoundError:
+            if suffix:
+                continue
+            raise
+        if not stat.S_ISREG(mode) or stat.S_IMODE(mode) != 0o600:
+            raise PermissionError(
+                "Endpoint store files must be regular files with mode 0600"
+            )
+
+
+def _cipher_value(operation: Callable[[str], str], value: str) -> str:
+    try:
+        return operation(value)
+    except Exception:
+        # Raise outside the handler to discard secret-bearing plugin exceptions, including __context__.
+        pass
+    raise ValueError("Endpoint store credential operation failed")
+
+
 class EndpointStore:
     """put_* creates or updates a complete record. Public reads always mask credentials."""
 
@@ -47,6 +110,10 @@ class EndpointStore:
             cipher = FernetCipher(key if key is not None else Fernet.generate_key())
         self._cipher = cipher
         self._lock = RLock()
+        if str(path) != ":memory:":
+            # An absolute filename also prevents SQLite interpreting a file: prefix as a URI.
+            path = Path(path).absolute()
+            _prepare_database(path)
         self._db = sqlite3.connect(path, check_same_thread=False)
         self._db.executescript("""
             PRAGMA foreign_keys = ON;
@@ -72,8 +139,8 @@ class EndpointStore:
         config = endpoint.to_public_dict()
         del config["api_key_hint"]
         if api_key is None and endpoint.api_key_ciphertext:
-            api_key = self._cipher.decrypt(endpoint.api_key_ciphertext)
-        secret = self._cipher.encrypt(api_key) if api_key else ""
+            api_key = _cipher_value(self._cipher.decrypt, endpoint.api_key_ciphertext)
+        secret = _cipher_value(self._cipher.encrypt, api_key) if api_key else ""
         hint = (
             api_key[-4:] if api_key and len(api_key) > 4 else "***" if api_key else ""
         )
@@ -85,7 +152,11 @@ class EndpointStore:
                 row = self._db.execute(
                     "SELECT headers FROM endpoints WHERE id=?", (endpoint.id,)
                 ).fetchone()
-                old = json.loads(self._cipher.decrypt(row[0])) if row else {}
+                old = (
+                    json.loads(_cipher_value(self._cipher.decrypt, row[0]))
+                    if row
+                    else {}
+                )
                 for name, value in headers.items():
                     if value == "***":
                         if name not in old:
@@ -101,7 +172,7 @@ class EndpointStore:
                 (
                     endpoint.id,
                     json.dumps(config),
-                    self._cipher.encrypt(json.dumps(headers)),
+                    _cipher_value(self._cipher.encrypt, json.dumps(headers)),
                     secret,
                     hint,
                     api_key is not None,
@@ -119,14 +190,16 @@ class EndpointStore:
             raise KeyError("Unknown provider endpoint")
         config, headers, secret, hint = row
         document = json.loads(config)
-        document["extra_headers"] = json.loads(self._cipher.decrypt(headers))
+        document["extra_headers"] = json.loads(
+            _cipher_value(self._cipher.decrypt, headers)
+        )
         return ProviderEndpoint(
             **document, api_key_ciphertext=secret, api_key_hint=hint
         )
 
     def _credentials(self, endpoint: ProviderEndpoint) -> str:
         return (
-            self._cipher.decrypt(endpoint.api_key_ciphertext)
+            _cipher_value(self._cipher.decrypt, endpoint.api_key_ciphertext)
             if endpoint.api_key_ciphertext
             else ""
         )

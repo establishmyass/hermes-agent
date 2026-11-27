@@ -13,7 +13,6 @@ from agent.relay_runtime import (
     RUNTIME_SCHEMA_VERSION,
 )
 from hermes_cli.platforms import PLATFORMS
-from tools.connectors.gateway.names import CONNECTOR_NAME_PREFIX
 from toolsets import BUILTIN_TOOL_NAMES, BUILTIN_TOOLSET_NAMES
 
 from .shared_metrics_prepared_compaction import (
@@ -23,6 +22,8 @@ from .shared_metrics_prepared_compaction import (
 from .shared_metrics_group_chats import GROUP_CHAT_SNAPSHOT_FIELDS
 from .shared_metrics_busy import BUSY_ARRIVAL_DISPOSITIONS, BUSY_ARRIVAL_METRIC, BUSY_PEAK_FIELD, BUSY_WAIT_BUCKETS
 from .shared_metrics_desktop_frames import DESKTOP_LONG_FRAME_ROW_BUCKETS, DESKTOP_LONG_FRAMES_METRIC
+
+CONNECTOR_NAME_PREFIX = "connectors__"
 
 SCHEMA_KEY = "hermes.metrics.schema_version"
 # A random per-emit token (no payload) on rows whose producer waits to learn they were SAVED: facts
@@ -1854,18 +1855,22 @@ def tool_error_class(kwargs: dict[str, Any], outcome: str | None = None) -> str:
     return _TOOL_ERROR_TYPES.get(error_type, "exception" if error_type else "unknown")
 
 
-# The tool gateway's execute codes (``tools.connectors.gateway.wire.EXECUTE_ERROR_CODES``) by class;
-# a code not listed here keeps ``tool_error`` unless its family is backend.
+# Classify recorded connector results even when their provider is absent.
 _CONNECTOR_CODE_CLASSES = {
     **dict.fromkeys(("CONNECTION_REQUIRED", "CONNECTION_EXPIRED"), "connection_required"),
     "TOOL_NOT_ALLOWED": "not_allowed",
     **dict.fromkeys(("ALIAS_REQUIRED", "ALIAS_UNKNOWN"), "alias"),
     "INVALID_ARGUMENTS": "invalid_arguments",
-    # Agent-side file input refusals (``tools.connectors.gateway.wire.FILE_ERROR_FAMILIES``).
+    # Agent-side file input refusals.
     "FILE_NOT_ALLOWED": "not_allowed",
     **dict.fromkeys(("FILE_NOT_FOUND", "FILE_TOO_LARGE"), "invalid_arguments"),
 }
-_CONNECTOR_FAMILY_CLASSES = {"backend": "connector_backend"}
+
+
+_CONNECTOR_BACKEND_CODES = {
+    "PROVIDER_ERROR", "PROVIDER_RATE_LIMITED", "PROVIDER_TIMEOUT", "POLICY_UNAVAILABLE",
+    "GATEWAY_ERROR", "FILE_UPLOAD_FAILED",
+}
 
 
 def connector_error_class(kwargs: dict[str, Any]) -> str | None:
@@ -1877,11 +1882,10 @@ def connector_error_class(kwargs: dict[str, Any]) -> str | None:
     code = str(error.get("code") or "").strip().upper()
     if not code:
         return None
-    # Late import: the wire module pulls pydantic, which the contract does not need at import.
-    from tools.connectors.gateway.wire import execute_error_family
-
-    family = execute_error_family(code, error.get("family") if isinstance(error.get("family"), str) else None)
-    return _CONNECTOR_FAMILY_CLASSES.get(family or "") or _CONNECTOR_CODE_CLASSES.get(code)
+    family = error.get("family")
+    if family == "backend" or (family != "product" and code in _CONNECTOR_BACKEND_CODES):
+        return "connector_backend"
+    return _CONNECTOR_CODE_CLASSES.get(code)
 
 
 def _result_error(result: Any) -> dict[str, Any]:

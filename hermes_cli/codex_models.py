@@ -172,7 +172,7 @@ def _fetch_models_from_api(access_token: str, base_url: Optional[str] = None) ->
         import httpx
         # The per-account catalog needs ChatGPT-Account-ID (else ``{"models":[]}`` with HTTP 200
         # masquerades as "no models") and, for residency-enforced workspaces, the residency header.
-        from agent.codex_headers import codex_account_headers
+        from hermes_cli.auth_codex import codex_account_headers
         headers = {"Authorization": f"Bearer {access_token}", **codex_account_headers(access_token)}
         from agent.model_metadata import fetch_codex_catalog_entries
         entries, _status = fetch_codex_catalog_entries(

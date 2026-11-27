@@ -1121,9 +1121,9 @@ class GatewayModelCommandsMixin:
         if not _fast_route_supports(model, runtime):
             return t("gateway.fast.not_supported")
         args = FAST_ARG_ALIASES.get(args, args)
-        from agent.codex_service_tiers import ultrafast_offered
-        ultrafast = ultrafast_offered(model, provider=runtime.get("provider"), base_url=runtime.get("base_url"),
-                                      access_token=runtime.get("api_key"))
+        from hermes_cli.models import resolve_fast_mode_overrides
+        ultrafast = resolve_fast_mode_overrides(model, provider=runtime.get("provider"),
+                                               base_url=runtime.get("base_url"), tier="ultrafast") is not None
         if args == "ultrafast" and not ultrafast:
             return t("gateway.fast.ultrafast_not_supported", model=model)
         if args and args != "status":

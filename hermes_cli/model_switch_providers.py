@@ -386,16 +386,7 @@ def _has_fast_aws_sdk_signal() -> bool:
 
 
 def _has_aws_sdk_creds_for_listing(slug: str, current_provider: str) -> bool:
-    """AWS SDK credential check; the full boto3 chain is only consulted for the *current* provider."""
-    if _has_fast_aws_sdk_signal():
-        return True
-    if str(slug or "").strip().lower() != str(current_provider or "").strip().lower():
-        return False
-    try:
-        from agent.bedrock_adapter import has_aws_credentials
-        return bool(has_aws_credentials())
-    except Exception:
-        return False
+    return _has_fast_aws_sdk_signal()
 
 
 def _is_aws_sdk(pconfig) -> bool:

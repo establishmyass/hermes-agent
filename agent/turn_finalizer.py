@@ -12,7 +12,7 @@ import time
 from contextlib import suppress
 from typing import Any, Callable, List, Optional, Tuple
 
-from agent.codex_responses_adapter import _summarize_user_message_for_log
+from agent.transports.responses.conversion import _summarize_user_message_for_log
 from agent.delegation_context import is_dispatcher_owned_worker_context
 from agent.interrupt_control import interrupted_during_api_call_reason
 from agent.turn_failure_copy import exit_reason_failure, stamp_failure

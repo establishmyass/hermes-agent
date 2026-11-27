@@ -398,6 +398,27 @@ def _base_client_kwargs(base_url, timeout) -> tuple[str, dict[str, Any]]:
     return normalized, kwargs
 
 
+def build_bearer_http_client(token_provider, *, sends_as_api_key=None, **httpx_kwargs):
+    import httpx
+
+    def authenticate(request):
+        for header in ("authorization", "api-key", "x-api-key"):
+            request.headers.pop(header, None)
+        try:
+            token = token_provider()
+        except ValueError:
+            token = None
+        if not isinstance(token, str) or not token:
+            logger.warning("Token provider returned no usable credential")
+            return
+        if sends_as_api_key and sends_as_api_key(token):
+            request.headers["x-api-key"] = token
+        else:
+            request.headers["Authorization"] = f"Bearer {token}"
+
+    return httpx.Client(event_hooks={"request": [authenticate]}, **httpx_kwargs)
+
+
 def _build_anthropic_client_with_bearer_hook(
     token_provider, base_url: str | None = None, timeout: float | None = None, *, drop_context_1m_beta: bool = False
 ):
@@ -408,7 +429,6 @@ def _build_anthropic_client_with_bearer_hook(
     placeholder ``auth_token`` is still required at construction and makes any leak diagnosable."""
     sdk = _require_sdk("Azure Foundry Anthropic-style endpoints with Entra ID auth", verb="Install with")
     normalize_proxy_env_vars()
-    from agent.azure_identity_adapter import build_bearer_http_client
     normalized_base_url, kwargs = _base_client_kwargs(base_url, timeout)
     # A key_cmd on the native host can print a Console API key, which (as in the static path's
     # _auth_style) belongs in x-api-key; OAuth tokens and Azure/third-party routes keep Bearer. The
@@ -418,7 +438,7 @@ def _build_anthropic_client_with_bearer_hook(
         token_provider, timeout=kwargs["timeout"],
         sends_as_api_key=(lambda token: not _is_oauth_token(token)) if is_native_anthropic_host(base_url) else None,
     )
-    kwargs["auth_token"] = "entra-id-bearer-via-http-hook"
+    kwargs["auth_token"] = "bearer-via-request-hook"
     betas = _common_betas_for_base_url(normalized_base_url, drop_context_1m_beta=drop_context_1m_beta)
     if anthropic_route_is_oauth(base_url, token_provider):
         # key_cmd-sourced Claude Code OAuth on the native host: a bare bearer without the Claude Code
@@ -519,30 +539,6 @@ def build_anthropic_client(api_key, base_url: str | None = None, timeout: float 
         for k, v in _attribution_headers().items():
             headers.setdefault(k, v)
     return _new_sdk_client(sdk, kwargs, headers, route=base_url)
-
-
-def build_anthropic_bedrock_client(region: str, timeout: float | None = None):
-    """AnthropicBedrock client for Bedrock Claude models (boto3 default credential chain). The
-    SDK's native Bedrock adapter gives full Claude feature parity (prompt caching, thinking
-    budgets, adaptive thinking, fast mode) that Converse lacks. The common betas plus
-    ``context-1m-2025-08-07`` are attached: without the latter Bedrock caps Opus 4.6/4.7 at 200K.
-    A configured ``bedrock.guardrail`` rides as InvokeModel headers so every client built here
-    (primary, auxiliary, per-request rebuild) enforces it. ``timeout`` is the resolved
-    ``providers.bedrock`` request timeout; None keeps the 900s read / 10s connect default."""
-    from agent.bedrock_adapter import bedrock_guardrail_headers, scoped_aws_session_kwargs
-    sdk = _require_sdk("the Bedrock provider")
-    if not hasattr(sdk, "AnthropicBedrock"):
-        raise ImportError("anthropic.AnthropicBedrock not available. Run: hermes pm repair")
-    # Routed multiplex profile: its own AWS_* from the secret scope (the SDK would otherwise read the
-    # launch profile's process env); unscoped passes nothing and keeps the default chain.
-    scoped = scoped_aws_session_kwargs()
-    aws_kwargs = {"aws_access_key": scoped.get("aws_access_key_id"), "aws_secret_key": scoped.get("aws_secret_access_key"),
-                  "aws_session_token": scoped.get("aws_session_token"), "aws_profile": scoped.get("profile_name")}
-    return sdk.AnthropicBedrock(
-        aws_region=region, timeout=_client_timeout(timeout), **{k: v for k, v in aws_kwargs.items() if v},
-        max_retries=0,  # retry belongs to hermes's outer loop (honors Retry-After)
-        default_headers={**_beta_header([*_COMMON_BETAS, _CONTEXT_1M_BETA]), **bedrock_guardrail_headers()},
-    )
 
 
 def _normalize_to_mcp_wire(name: str) -> str:
@@ -808,10 +804,7 @@ def _is_stream_unavailable_error(exc: Exception) -> bool:
         return True
     if "unexpected event order" in err_lower:
         return True
-    if "invokemodelwithresponsestream" not in err_lower:
-        return False
-    from agent.bedrock_adapter import is_streaming_access_denied_error
-    return is_streaming_access_denied_error(exc)
+    return False
 
 
 def _stream_final_message(stream_fn, api_kwargs, log_prefix, on_stream_event, on_response):

@@ -16,7 +16,7 @@ import logging
 import time
 from typing import Any, Awaitable, Callable, Dict, Optional
 
-from agent.codex_responses_adapter import extract_developer_prompt
+from agent.transports.responses.conversion import extract_developer_prompt
 
 logger = logging.getLogger(__name__)
 

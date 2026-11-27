@@ -11,7 +11,6 @@ from typing import Any
 
 from agent.cache_bounds import drop_expired, evict_oldest
 
-# Same bound as ``agent.codex_service_tiers._MAX_CATALOGS`` for the same token-fingerprint keys.
 CODEX_CACHE_MAX = 128
 # Every writer of a paired memo (value + stamp, context + max-context) holds this from sweep to publish:
 # a sweep pops two tables, and a refresh landing between the pops would keep half an entry.

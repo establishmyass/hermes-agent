@@ -99,6 +99,8 @@ class NormalizedRequest:
     max_tokens: int | None = None
     temperature: float | None = None
     thinking: Json | None = None  # Native Anthropic thinking configuration.
+    # Indexed by transcript position and supplied only by the request-local cache planner.
+    tool_cache_breakpoints: dict[int, Json] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

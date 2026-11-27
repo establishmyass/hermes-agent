@@ -1,6 +1,7 @@
 """Bridge a core failover group to the agent's request and response contracts."""
 
 from contextlib import closing
+from dataclasses import replace
 from types import SimpleNamespace
 
 from agent.transports import register_transport
@@ -29,10 +30,18 @@ def create_routed_agent(agent_cls, router, group, **options):
     targets = router.store.get_group(group).ordered_targets
     if not targets:
         raise ValueError("Cannot construct an agent for an empty group")
-    endpoint_id, model = targets[0]
-    model = model or router.store.get_endpoint(endpoint_id)["default_model"]
+    for endpoint_id, model in targets:
+        endpoint = router.store.get_endpoint(endpoint_id)
+        if endpoint["enabled"]:
+            break
+    else:
+        raise ValueError(
+            "Cannot construct an agent for a group without an enabled target"
+        )
+    model = model or endpoint["default_model"]
+    options.setdefault("base_url", endpoint["base_url"])
     agent = agent_cls(
-        model=model, provider="four_wire", api_mode="four_wire", **options
+        model=model, provider=endpoint["wire_style"], api_mode="four_wire", **options
     )
     agent.llm_router = router
     agent.llm_group = group
@@ -47,10 +56,38 @@ def dispatch(agent, kwargs, *, stream=False, on_first_delta=None):
         kwargs.get("temperature"),
         kwargs.get("thinking"),
     )
+
+    def for_target(wire_style, base_url, model):
+        if wire_style != "anthropic":
+            return request
+        from agent.agent_runtime_helpers import plan_cache_sections_for_destination
+
+        messages, tools = plan_cache_sections_for_destination(
+            request.messages,
+            request.tools,
+            provider=wire_style,
+            api_mode="anthropic_messages",
+            base_url=base_url,
+            model=model,
+            cache_disabled=getattr(agent, "_cache_disabled", False),
+            cache_ttl=getattr(agent, "_cache_ttl", None),
+            cache_ttl_auto=getattr(agent, "_cache_ttl_auto", False),
+            static_system_prefix=getattr(agent, "_cached_system_prompt_static", None),
+            session_system_prompt=getattr(agent, "_cached_system_prompt", None),
+        )
+        tool_marks = {
+            i: m["cache_control"]
+            for i, m in enumerate(messages)
+            if m["role"] == "tool" and "cache_control" in m
+        }
+        return replace(
+            request, messages=messages, tools=tools, tool_cache_breakpoints=tool_marks
+        )
+
     if not stream:
-        result = agent.llm_router.complete(agent.llm_group, request)
+        result = agent.llm_router.complete(agent.llm_group, for_target)
     else:
-        with closing(agent.llm_router.stream(agent.llm_group, request)) as events:
+        with closing(agent.llm_router.stream(agent.llm_group, for_target)) as events:
             for event in events:
                 if agent._interrupt_requested:
                     raise InterruptedError("Agent interrupted during model call")

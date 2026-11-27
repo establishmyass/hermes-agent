@@ -11,6 +11,22 @@ from utils import base_url_host_matches, base_url_hostname
 logger = logging.getLogger(__name__)
 
 
+_PLUGIN_ONLY_ROUTES = {
+    "bedrock": "Bedrock", "amazon-bedrock": "Bedrock", "bedrock_converse": "Bedrock",
+    "azure": "Azure", "azure-foundry": "Azure", "azure-openai": "Azure",
+    "codex": "Codex", "openai-codex": "Codex", "codex_app_server": "Codex",
+}
+
+
+def check_builtin_route(provider=None, api_mode=None):
+    """Reject retired built-in routes before looking up credentials or creating a client."""
+    for name in (provider, api_mode):
+        key = (name or "").strip().lower()
+        vendor = _PLUGIN_ONLY_ROUTES.get(ALIASES.get(key, key))
+        if vendor:
+            raise ValueError(f"Configure {vendor} through a provider plugin.")
+
+
 # -- Hermes overlay: metadata models.dev doesn't provide ----------------------
 
 @dataclass(frozen=True)

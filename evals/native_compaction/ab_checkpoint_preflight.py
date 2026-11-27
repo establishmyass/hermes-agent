@@ -141,7 +141,7 @@ def _request_facts(req: dict) -> dict:
 
 
 def _preflight_estimate(agent, messages) -> int | None:
-    from agent.codex_responses_adapter import estimate_native_responses_preflight_tokens
+    from agent.transports.responses.conversion import estimate_native_responses_preflight_tokens
 
     return estimate_native_responses_preflight_tokens(agent, messages, system_prompt="", tools=None)
 

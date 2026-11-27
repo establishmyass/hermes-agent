@@ -24,11 +24,10 @@ import agent.tool_executor as te
 import agent.turn_usage as tu
 import tools.delegate_tool_results as dr
 import agent.usage_pricing as up
-import agent.codex_runtime as cr
 from run_agent import AIAgent
-for mod in (te, tu, dr, up, cr):
+for mod in (te, tu, dr, up):
     assert pathlib.Path(mod.__file__).is_relative_to(root), mod.__file__
-print(json.dumps({'sha': subprocess.check_output(['git','rev-parse','HEAD'],text=True, encoding='utf-8', errors='replace').strip(), 'modules': {m.__name__:m.__file__ for m in (te,tu,dr,up,cr)}, 'home':home.name}), flush=True)
+print(json.dumps({'sha': subprocess.check_output(['git','rev-parse','HEAD'],text=True, encoding='utf-8', errors='replace').strip(), 'modules': {m.__name__:m.__file__ for m in (te,tu,dr,up)}, 'home':home.name}), flush=True)
 a = AIAgent(api_key='offline-fixture', base_url='http://127.0.0.1:9/v1', provider='openai-compat', model='offline-test', enabled_toolsets=[], quiet_mode=True, skip_context_files=True, skip_memory=True, save_trajectories=False)
 a._delegate_depth = 1; a._delegate_role = 'orchestrator'
 assert te._resolve_sequential_tool_timeout() == 0.3
@@ -94,14 +93,13 @@ for provider,mode,raw in cases:
     long_budget=dr._parent_summary_char_budget(b,1)
     usage_rows.append({'provider':provider,'mode':mode,**fresh,'long_lived_budget':long_budget})
 # Raw native adapter response -> production conversion -> writer -> budget.
-from agent.bedrock_adapter import normalize_converse_response
 import importlib
 import providers as _providers
 
 _providers.get_provider_profile("gemini")
 _usage_from_metadata = importlib.import_module("plugins.model_providers.google.native_adapter")._usage_from_metadata
 native=[]
-for provider, raw in [('bedrock',normalize_converse_response({'usage':{'inputTokens':5000,'cacheReadInputTokens':20000,'cacheWriteInputTokens':5000,'outputTokens':100}}).usage),('google',_usage_from_metadata({'promptTokenCount':30000,'cachedContentTokenCount':25000,'candidatesTokenCount':100,'totalTokenCount':30100}))]:
+for provider, raw in [('google',_usage_from_metadata({'promptTokenCount':30000,'cachedContentTokenCount':25000,'candidatesTokenCount':100,'totalTokenCount':30100}))]:
     b=parent(provider); values=record(b,raw); assert values['prompt']==30000
     native.append({'provider':provider,**values})
 print(json.dumps({'provider_writers':usage_rows,'native_adapters':native}),flush=True)
@@ -114,10 +112,6 @@ moa=record(b,chat)
 results=[{'task_index':0,'summary':'X'*5000}]
 dr._apply_summary_budget(results,b)
 print(json.dumps({'moa':{**moa,'actual_aggregator_prompt':30000,'anchor_prompt':b._usage_anchor.prompt_tokens if hasattr(b._usage_anchor,'prompt_tokens') else repr(b._usage_anchor),'truncated':results[0].get('summary_truncated',False)}}),flush=True)
-b=parent('openai-codex','codex_app_server')
-b._last_turn_usage=None
-codex=cr._record_codex_app_server_usage(b,NS(token_usage_last={'inputTokens':170000,'cachedInputTokens':20000,'outputTokens':100},model_context_window=200000))
-print(json.dumps({'codex_app_server':{'returned_prompt':codex['prompt_tokens'],'last_turn_usage':b._last_turn_usage,'compressor_prompt':b.context_compressor.last_prompt_tokens,'budget':dr._parent_summary_char_budget(b,1)}}),flush=True)
 # Missing usage and full-context defaults, including a current turn with no usage.
 b=parent('openai-compat'); record(b,{'prompt_tokens':190000,'completion_tokens':100})
 print(json.dumps({'near_full_budget':dr._parent_summary_char_budget(b,1),'near_full_batch_budget':dr._parent_summary_char_budget(b,5)}),flush=True)

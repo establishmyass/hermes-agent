@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Callable, Iterator
 from contextlib import closing, nullcontext
 from dataclasses import replace
@@ -24,6 +25,9 @@ from .types import (
     StreamEvent,
     WireAdapter,
 )
+
+
+RouterRequest = NormalizedRequest | Callable[[str, str, str], NormalizedRequest]
 
 
 _ADAPTERS: dict[str, type[WireAdapter]] = {
@@ -58,7 +62,7 @@ class NonRetryableProviderError(ProviderError):
 def _status_error(status: int) -> ProviderError:
     cls = (
         RetryableProviderError
-        if status in (429, 500, 502, 503, 504, 529)
+        if status == 429 or 500 <= status < 600
         else NonRetryableProviderError
     )
     return cls(f"Provider returned HTTP {status}", status)
@@ -108,7 +112,9 @@ def _frames(response: httpx.Response) -> Iterator[Json]:
 
 
 class FailoverRouter:
-    """Pass a shared httpx.Client for pooling or mocked I/O. Its owner closes it."""
+    """The caller owns a shared HTTP client. A request factory runs once per attempted
+    destination so cache policy can follow the actual wire through failover.
+    """
 
     def __init__(
         self,
@@ -117,6 +123,15 @@ class FailoverRouter:
         *,
         clock: Callable[[], float] = monotonic,
     ):
+        # HTTPX logs the reason phrase; HTTPcore trace loggers include response headers.
+        for name in ("httpx", "httpcore"):
+            parent = logging.getLogger(name)
+            parent.setLevel(max(parent.getEffectiveLevel(), logging.WARNING))
+            for child_name in list(logging.root.manager.loggerDict):
+                if child_name.startswith(name + "."):
+                    child = logging.getLogger(child_name)
+                    if child.getEffectiveLevel() < logging.WARNING:
+                        child.setLevel(logging.WARNING)
         self.store = store
         self._client = client
         self._clock = clock
@@ -127,13 +142,15 @@ class FailoverRouter:
         self,
         endpoint: ProviderEndpoint,
         model: str,
-        request: NormalizedRequest,
+        request: RouterRequest,
         stream: bool,
     ) -> Iterator[StreamEvent]:
         cls = _ADAPTERS.get(endpoint.wire_style)
         if cls is None:
             raise NonRetryableProviderError("Unregistered wire style")
         adapter = cls()
+        if callable(request):
+            request = request(endpoint.wire_style, endpoint.base_url, model)
         path, body = adapter.request(request, model, stream)
         base = endpoint.base_url.rstrip("/")
         if httpx.URL(base).path == "/":
@@ -178,7 +195,7 @@ class FailoverRouter:
         self,
         endpoint_id: str,
         model: str,
-        request: NormalizedRequest,
+        request: RouterRequest,
         stream: bool,
     ) -> Iterator[StreamEvent]:
         try:
@@ -190,6 +207,8 @@ class FailoverRouter:
                     )
                 yield event
             return
+        except httpx.HTTPStatusError as exc:
+            error = _status_error(exc.response.status_code)
         except ProviderError as exc:
             # Plugin exceptions may also contain provider bodies or request headers.
             if type(exc.status_code) is int and 100 <= exc.status_code <= 599:
@@ -217,7 +236,7 @@ class FailoverRouter:
         raise error
 
     def _dispatch(
-        self, group_id: str, request: NormalizedRequest, stream: bool
+        self, group_id: str, request: RouterRequest, stream: bool
     ) -> Iterator[StreamEvent]:
         group = self.store.get_group(group_id)
         last_error = RetryableProviderError(
@@ -253,13 +272,11 @@ class FailoverRouter:
                 last_error = exc
         raise last_error
 
-    def complete(self, group_id: str, request: NormalizedRequest) -> NormalizedResponse:
+    def complete(self, group_id: str, request: RouterRequest) -> NormalizedResponse:
         with closing(self._dispatch(group_id, request, False)) as events:
             return next(events).response
 
-    def stream(
-        self, group_id: str, request: NormalizedRequest
-    ) -> Iterator[StreamEvent]:
+    def stream(self, group_id: str, request: RouterRequest) -> Iterator[StreamEvent]:
         return self._dispatch(group_id, request, True)
 
     def test_endpoint(self, endpoint_id: str, model: str | None = None) -> Json:

@@ -1,12 +1,18 @@
 """Native wire contracts exercised through the public router, entirely over MockTransport."""
 
 import json
+import logging
+import os
 import sqlite3
+import stat
+import subprocess
+import sys
 import traceback
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
 import httpx
 from cryptography.fernet import Fernet
@@ -23,6 +29,17 @@ from core.llm import (
 )
 from core.llm.adapters.openai_chat import ChatAdapter
 
+
+REMOVED_ADAPTERS = (
+    "bedrock_adapter",
+    "bedrock_service_tiers",
+    "azure_identity_adapter",
+    "codex_headers",
+    "codex_responses_adapter",
+    "codex_runtime",
+    "codex_runtime_history_seed",
+    "codex_service_tiers",
+)
 
 SECRET = "sk-test-secret-9999"
 CACHE = {"type": "ephemeral", "ttl": "1h"}
@@ -231,6 +248,100 @@ def streams(style):
     ]
 
 
+def _offline_agent_turn():
+    # This runs in a fresh interpreter because AIAgent installs process-wide logging and plugins.
+    import socket
+
+    attempted = []
+    retired = {"agent." + name for name in REMOVED_ADAPTERS}
+
+    def record_imports(event, args):
+        if event == "import" and args[0] in retired:
+            attempted.append(args[0])
+
+    sys.addaudithook(record_imports)
+    with (
+        patch.dict(sys.modules, {"nemo_relay": None}),
+        patch.object(
+            socket.socket,
+            "connect",
+            side_effect=AssertionError("Unexpected network access"),
+        ),
+    ):
+        from run_agent import AIAgent
+
+        from agent.auxiliary_client import resolve_provider_client
+        from hermes_cli.runtime_provider import resolve_runtime_provider
+
+        for provider in ("azure", "azure-foundry", "bedrock", "codex", "openai-codex"):
+            with TestCase().assertRaisesRegex(ValueError, "provider plugin"):
+                AIAgent(provider=provider, model="fixture", quiet_mode=True)
+            with TestCase().assertRaisesRegex(ValueError, "provider plugin"):
+                resolve_provider_client(provider)
+            with TestCase().assertRaisesRegex(ValueError, "provider plugin"):
+                resolve_runtime_provider(requested=provider)
+
+        requests = []
+
+        def handle(req):
+            body = json.loads(req.content)
+            requests.append(body)
+            if req.url.host == "first.invalid":
+                return httpx.Response(503)
+            return (
+                sse(
+                    [
+                        {"type": "message_start", "message": {"usage": {}}},
+                        {
+                            "type": "content_block_start",
+                            "index": 0,
+                            "content_block": {"type": "text", "text": "offline answer"},
+                        },
+                        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+                        {"type": "message_stop"},
+                    ]
+                )
+                if body["stream"]
+                else httpx.Response(
+                    200,
+                    json={
+                        "content": [{"type": "text", "text": "offline answer"}],
+                        "stop_reason": "end_turn",
+                    },
+                )
+            )
+
+        store = EndpointStore()
+        try:
+            for style, name in (("openai_chat", "first"), ("anthropic", "second")):
+                store.put_endpoint(endpoint(style, name))
+            store.put_group(FailoverGroup("main", [("first", ""), ("second", "")]))
+            with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+                agent = AIAgent.from_llm_router(
+                    FailoverRouter(store, client),
+                    quiet_mode=True,
+                    enabled_toolsets=[],
+                    skip_context_files=True,
+                    skip_memory=True,
+                    skip_background_review=True,
+                    save_trajectories=False,
+                    max_iterations=2,
+                )
+                try:
+                    result = agent.run_conversation(
+                        "Reply with the fixture text.", system_message="Fixed prefix."
+                    )
+                finally:
+                    agent.close()
+            assert result["final_response"] == "offline answer", result.get("error")
+            assert not attempted, attempted
+            chat, anthropic = requests
+            assert "cache_control" not in json.dumps(chat)
+            assert any("cache_control" in block for block in anthropic["system"])
+        finally:
+            store.close()
+
+
 class FourWireTests(TestCase):
     def setUp(self):
         self.store = EndpointStore()
@@ -246,6 +357,211 @@ class FourWireTests(TestCase):
         client = httpx.Client(transport=httpx.MockTransport(handle))
         self.addCleanup(client.close)
         return FailoverRouter(self.store, client, clock=lambda: self.now)
+
+    def test_private_database_sidecars_and_master_key(self):
+        from core.llm.store import load_master_key_file
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            key = Fernet.generate_key()
+            keyfile = root / "master"
+            keyfile.write_bytes(key + b"\n")
+            keyfile.chmod(0o400)
+            self.assertEqual(load_master_key_file(keyfile), key)
+            with self.assertRaises(PermissionError):
+                load_master_key_file(keyfile, workspace_roots=[root])
+            link = root / "link"
+            link.symlink_to(keyfile)
+            with self.assertRaises(OSError):
+                load_master_key_file(link)
+            keyfile.chmod(0o644)
+            with self.assertRaises(PermissionError):
+                load_master_key_file(keyfile)
+
+            path = root / "db"
+            mask = os.umask(0)
+            try:
+                store = EndpointStore(path, key=key)
+                store.close()
+                with sqlite3.connect(path) as db:
+                    db.execute("PRAGMA journal_mode=WAL")
+                    db.execute("CREATE TABLE permission_probe (id INTEGER)")
+                    for name in ("db", "db-wal", "db-shm"):
+                        self.assertEqual(
+                            stat.S_IMODE((root / name).stat().st_mode), 0o600
+                        )
+                db.close()
+            finally:
+                os.umask(mask)
+            for name in ("db-wal", "db-shm", "db"):
+                unsafe = root / name
+                unsafe.touch()
+                unsafe.chmod(0o644)
+                with self.assertRaises(PermissionError):
+                    EndpointStore(path, key=key)
+                unsafe.unlink()
+
+    def test_tool_result_is_data_and_only_assistants_replay(self):
+        from core.llm.adapters.anthropic import AnthropicAdapter
+
+        text = {"type": "text", "text": "result"}
+        image = {
+            "type": "image_url",
+            "image_url": {"url": "https://img.invalid"},
+            "cache_control": CACHE,
+        }
+        untrusted = [dict(text, cache_control=CACHE), *BLOCKS[:2], image]
+        messages = [
+            {
+                "role": "assistant",
+                "anthropic_content_blocks": BLOCKS,
+                "cache_control": CACHE,
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "content": untrusted,
+                "anthropic_content_blocks": BLOCKS,
+                "cache_control": CACHE,
+            },
+            {
+                "role": "user",
+                "anthropic_content_blocks": BLOCKS,
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "c2",
+                        "content": untrusted,
+                        "cache_control": CACHE,
+                    },
+                    *BLOCKS[:2],
+                    image,
+                ],
+            },
+        ]
+        _, body = AnthropicAdapter().request(NormalizedRequest(messages), "m", False)
+        assistant, user = body["messages"]
+        self.assertEqual(
+            assistant["content"], [*BLOCKS[:-1], dict(BLOCKS[-1], cache_control=CACHE)]
+        )
+        converted = {
+            "type": "image",
+            "source": {"type": "url", "url": "https://img.invalid"},
+        }
+        self.assertEqual(
+            user["content"],
+            [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": call_id,
+                    "content": [text, converted],
+                }
+                for call_id in ("c1", "c2")
+            ]
+            + [dict(converted, cache_control=CACHE)],
+        )
+        self.assertIn("cache_control", untrusted[0])
+        plan = NormalizedRequest(
+            messages, tool_cache_breakpoints={1: {"type": "ephemeral"}}
+        )
+        _, planned = AnthropicAdapter().request(plan, "m", False)
+        result = planned["messages"][1]["content"][0]
+        self.assertEqual(result["cache_control"], {"type": "ephemeral"})
+        self.assertNotIn("cache_control", json.dumps(result["content"]))
+
+    def test_status_hooks_failover_and_standalone_log_privacy(self):
+        loggers = [
+            logging.getLogger(name) for name in ("httpx", "httpcore", "httpcore.http11")
+        ]
+        for logger in loggers:
+            self.addCleanup(logger.setLevel, logger.level)
+            logger.setLevel(logging.DEBUG)
+        self.configure(endpoint("openai_chat"), endpoint("openai_chat", "second"))
+        for status in (429, 500, 507, 400):
+            with self.subTest(status=status):
+                hosts = []
+
+                def handle(req):
+                    hosts.append(req.url.host)
+                    logging.getLogger("httpcore.http11").debug(
+                        "response header %s", SECRET
+                    )
+                    return httpx.Response(
+                        status if len(hosts) == 1 else 200,
+                        json=BODIES["openai_chat"],
+                        extensions={"reason_phrase": SECRET.encode()},
+                    )
+
+                with httpx.Client(
+                    transport=httpx.MockTransport(handle),
+                    event_hooks={"response": [httpx.Response.raise_for_status]},
+                ) as client:
+                    with self.assertNoLogs(level=logging.DEBUG):
+                        router = FailoverRouter(self.store, client)
+                        if status == 400:
+                            with self.assertRaises(NonRetryableProviderError) as caught:
+                                router.complete("main", REQUEST)
+                            self.assertEqual(caught.exception.status_code, 400)
+                            self.assertIsNone(caught.exception.__context__)
+                        else:
+                            self.assertEqual(
+                                router.complete("main", REQUEST).content, "hello"
+                            )
+                self.assertEqual(
+                    hosts,
+                    ["first.invalid"]
+                    if status == 400
+                    else ["first.invalid", "second.invalid"],
+                )
+
+    def test_store_cipher_failure_has_no_secret_bearing_cause(self):
+        class Cipher:
+            def encrypt(self, value):
+                raise RuntimeError(value)
+
+            def decrypt(self, value):
+                raise RuntimeError(value)
+
+        store = EndpointStore(cipher=Cipher())
+        self.addCleanup(store.close)
+        ep = endpoint("openai_chat", extra_headers={"X-Secret": SECRET})
+        for key, item in (
+            (SECRET, ep),
+            (None, ep),
+            (None, replace(ep, api_key_ciphertext=SECRET)),
+        ):
+            with self.assertRaises(ValueError) as caught:
+                store.put_endpoint(item, api_key=key)
+            self.assertNotIn(
+                SECRET, "".join(traceback.format_exception(caught.exception))
+            )
+            self.assertIsNone(caught.exception.__context__)
+        self.assertEqual(store.list_endpoints(), [])
+
+    def test_run_conversation_plans_cache_for_anthropic_fallback(self):
+        with TemporaryDirectory() as home:
+            command = "from tests.deification.test_wp02_four_wire_llm import _offline_agent_turn; _offline_agent_turn()"
+            subprocess.run(
+                [sys.executable, "-c", command],
+                check=True,
+                timeout=35,
+                env={
+                    **os.environ,
+                    "HERMES_HOME": home,
+                    "HERMES_RUNTIME_DIR": home + "/runtime",
+                    "HERMES_BUNDLED_PLUGINS": home + "/plugins",
+                    "HERMES_DISABLE_TELEMETRY": "1",
+                },
+            )
+
+    def test_vendor_adapters_are_removed(self):
+        from importlib.util import find_spec
+
+        for module in REMOVED_ADAPTERS:
+            self.assertIsNone(find_spec("agent." + module))
+        self.assertFalse(
+            list((Path(__file__).resolve().parents[2] / "agent").glob("codex_*.py"))
+        )
 
     def test_all_wires_and_tool_result_replay(self):
         for style, path in PATHS.items():
@@ -574,6 +890,9 @@ class FourWireTests(TestCase):
         class Turn(TurnFacadeMixin):
             def __init__(self, **options):
                 self.api_mode = options["api_mode"]
+                self.provider = options["provider"]
+                self.base_url = options["base_url"]
+                self.model = options["model"]
                 self._interrupt_requested = False
                 self.text, self.thoughts = [], []
                 self._fire_stream_delta = self.text.append
@@ -581,6 +900,10 @@ class FourWireTests(TestCase):
 
         self.configure(endpoint("anthropic"))
         agent = Turn.from_llm_router(self.router(lambda req: sse(streams("anthropic"))))
+        from agent.agent_runtime_helpers import anthropic_prompt_cache_policy
+
+        self.assertEqual(agent.provider, "anthropic")
+        self.assertEqual(anthropic_prompt_cache_policy(agent), (True, True))
         response = dispatch(
             agent, {"messages": REQUEST.messages, "tools": REQUEST.tools}, stream=True
         )

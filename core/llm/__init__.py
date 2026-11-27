@@ -6,7 +6,7 @@ from .router import (
     RetryableProviderError,
     register_wire_adapter,
 )
-from .store import EndpointStore, FernetCipher, SecretCipher
+from .store import EndpointStore, FernetCipher, SecretCipher, load_master_key_file
 from .types import (
     FailoverGroup,
     NormalizedRequest,
@@ -33,5 +33,6 @@ __all__ = [
     "UsageMetrics",
     "WireAdapter",
     "WireStyle",
+    "load_master_key_file",
     "register_wire_adapter",
 ]

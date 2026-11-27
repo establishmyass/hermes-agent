@@ -22,27 +22,72 @@ def _block(part: Json) -> Json:
         source = {"type": "base64", "media_type": mime, "data": data}
     else:
         source = {"type": "url", "url": url}
-    return {"type": "image", "source": source}
+    block = {"type": "image", "source": source}
+    if "cache_control" in part:
+        block["cache_control"] = part["cache_control"]
+    return block
+
+
+_INPUT_BLOCKS = {"text", "image", "image_url", "document", "search_result"}
+
+
+def _input_data(value, *, tool=False):
+    if isinstance(value, list):
+        return [
+            _input_data(v, tool=tool)
+            for v in value
+            if not isinstance(v, dict)
+            or v.get("type") not in {"thinking", "redacted_thinking", "tool_use"}
+        ]
+    if isinstance(value, dict):
+        tool = tool or value.get("type") == "tool_result"
+        return {
+            k: _input_data(v, tool=tool)
+            for k, v in value.items()
+            if not tool or k != "cache_control"
+        }
+    return value
+
+
+def _tool_result(block: Json) -> Json:
+    result = _input_data(block, tool=True)
+    if isinstance(result.get("content"), list):
+        result["content"] = [
+            _block(p) for p in result["content"] if p["type"] in _INPUT_BLOCKS
+        ]
+    return result
 
 
 def _blocks(msg: Json) -> list[Json]:
     content = msg.get("content")
-    if msg.get("anthropic_content_blocks"):
-        blocks = [dict(b) for b in msg["anthropic_content_blocks"]]
-    elif msg["role"] == "tool":
-        result = [_block(p) for p in content] if isinstance(content, list) else content
+    if msg["role"] == "assistant" and msg.get("anthropic_content_blocks"):
         blocks = [
-            {
-                "type": "tool_result",
-                "tool_use_id": msg["tool_call_id"],
-                "content": result,
-            }
+            _tool_result(b) if b["type"] == "tool_result" else dict(b)
+            for b in msg["anthropic_content_blocks"]
+        ]
+    elif msg["role"] == "tool":
+        return [
+            _tool_result(
+                {
+                    "type": "tool_result",
+                    "tool_use_id": msg["tool_call_id"],
+                    "content": content,
+                }
+            )
         ]
     else:
-        blocks = [_block(p) for p in content] if isinstance(content, list) else []
+        blocks = []
+        if isinstance(content, list):
+            for part in content:
+                if part["type"] == "tool_result":
+                    blocks.append(_tool_result(part))
+                elif msg["role"] == "assistant":
+                    blocks.append(_block(part))
+                elif part["type"] in _INPUT_BLOCKS:
+                    blocks.append(_block(_input_data(part)))
         if isinstance(content, str) and content:
             blocks.append({"type": "text", "text": content})
-        for call in msg.get("tool_calls", []):
+        for call in msg.get("tool_calls", []) if msg["role"] == "assistant" else ():
             fn = call["function"]
             blocks.append(
                 {
@@ -52,7 +97,7 @@ def _blocks(msg: Json) -> list[Json]:
                     "input": json.loads(fn["arguments"]),
                 }
             )
-    if blocks and "cache_control" in msg:
+    if blocks and blocks[-1]["type"] != "tool_result" and "cache_control" in msg:
         blocks[-1]["cache_control"] = msg["cache_control"]
     return blocks
 
@@ -66,8 +111,10 @@ class AnthropicAdapter:
         self, request: NormalizedRequest, model: str, stream: bool
     ) -> tuple[str, Json]:
         system, messages = [], []
-        for msg in request.messages:
+        for index, msg in enumerate(request.messages):
             blocks = _blocks(msg)
+            if msg["role"] == "tool" and index in request.tool_cache_breakpoints:
+                blocks[0]["cache_control"] = request.tool_cache_breakpoints[index]
             if msg["role"] in ("system", "developer"):
                 system.extend(blocks)
                 continue
