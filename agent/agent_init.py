@@ -689,15 +689,7 @@ def _init_anthropic_client(agent, api_key, base_url, _provider_timeout):
 def _init_moa_client(agent, api_key):
     """provider == "moa": virtual Mixture-of-Agents facade, no real HTTP client."""
     from agent.moa_loop import bind_moa_runtime
-    # build_moa_facade relays "moa.*" events through tool_progress_callback so every surface
-    # shows each reference's answer before the aggregator acts. Display-only; shared with
-    # fallback-restore so a restored facade keeps emitting.
-    # build_moa_facade wires the reference relay that routes reference-model outputs to the agent's
-    # tool_progress_callback so every surface that already consumes it (CLI spinner/scrollback, TUI,
-    # desktop, gateway) can show each reference's answer as a labelled block before the aggregator acts. The
-    # facade emits "moa.reference", "moa.progress", "moa.phase", and "moa.aggregating" events, forwarded
-    # through the same callback the tool lifecycle uses. Best-effort and cache-safe — display-only events,
-    # they never touch the message history. See #53802.
+    # The shared binder relays reference-model progress to tool callbacks during init and fallback restore (#53802).
     bind_moa_runtime(agent, agent.model, api_key)
     if not agent.quiet_mode:
         print(f"🤖 AI Agent initialized with MoA preset: {agent.model}")
@@ -930,6 +922,12 @@ def _build_client(agent, api_key, base_url, fallback_model):
     # responses.stream()). One provider/model timeout up front so every path applies it.
     agent._anthropic_client = None
     agent._is_anthropic_oauth = False
+    if agent.api_mode == "four_wire":
+        # The router owns per-endpoint credentials and HTTP clients.
+        agent.client = None
+        agent._client_kwargs = {}
+        agent.api_key = ""
+        return
     _provider_timeout = get_provider_request_timeout(agent.provider, agent.model)
     if agent.api_mode == "anthropic_messages":
         _init_anthropic_client(agent, api_key, base_url, _provider_timeout)

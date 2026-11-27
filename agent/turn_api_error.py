@@ -80,6 +80,17 @@ def handle_api_error(
     if agent.thinking_callback:
         agent.thinking_callback("")
 
+    if getattr(agent, "api_mode", None) == "four_wire":
+        from core.llm.router import ProviderError, RetryableProviderError
+
+        if isinstance(api_error, ProviderError):
+            # The router already tried every eligible target or delivered part of the stream.
+            return _verdict("return", {
+                "final_response": str(api_error), "error": str(api_error), "messages": messages,
+                "api_calls": api_call_count, "completed": False, "failed": True,
+                "failure_retryable": isinstance(api_error, RetryableProviderError),
+            })
+
     _recovered, active_system_prompt = recover_before_classification(
         agent, api_error, messages=messages, api_messages=api_messages, api_kwargs=api_kwargs,
         active_system_prompt=active_system_prompt,

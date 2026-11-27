@@ -38,6 +38,13 @@ def bind_detached_fork_origin(origin: str) -> Iterator[None]:
 class TurnFacadeMixin:
     """run_conversation()/chat() (see module docstring)."""
 
+    @classmethod
+    def from_llm_router(cls, router, group: str = "main", **options):
+        """Construct an agent whose model turns use the given core.llm.FailoverRouter."""
+        from agent.transports.four_wire import create_routed_agent
+
+        return create_routed_agent(cls, router, group, **options)
+
     def run_conversation(
         self, user_message: Any, system_message: str | None=None,
         conversation_history: list[dict[str, Any]] | None=None, task_id: str | None=None,

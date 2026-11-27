@@ -754,13 +754,11 @@ def _bedrock_converse_call(api_kwargs: dict, *, stream: bool, on_stream_denied=N
 
 
 def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client):
-    """Run one non-streaming LLM request for the active api_mode and return it.
-
-    Shared by ``interruptible_api_call`` and ``direct_api_call``. ``make_client(reason,
-    kind=...)`` builds the per-request client (``"openai"`` / ``"anthropic_messages"``)
-    so callers can register it with their abort/close machinery; bedrock / MoA
-    manage their own clients. Interrupt/abort/close semantics stay in callers.
-    """
+    """Dispatch a direct or interruptible request. Callers own abort/close for SDK clients
+    returned by ``make_client``. Bedrock, MoA and the four-wire router own their clients."""
+    if agent.api_mode == "four_wire":
+        from agent.transports.four_wire import dispatch
+        return dispatch(agent, api_kwargs)
     if agent.api_mode == "codex_responses":
         return agent._run_codex_stream(api_kwargs, client=make_client("codex_stream_request"),
             on_first_delta=getattr(agent, "_codex_on_first_delta", None))
@@ -1480,13 +1478,7 @@ def _build_chat_completions_kwargs(agent, api_messages, tools_for_api, reasoning
 
 
 def build_api_kwargs(agent, api_messages: list, tools_for_api: list | None = None) -> dict:
-    """Build the keyword arguments dict for the active API mode.
-
-    Wraps the per-api_mode builder so the conversation-affinity headers (OpenCode's
-    ``x-opencode-session``, a custom provider's opt-in ``session_affinity_header``) ride on
-    every request regardless of transport (chat_completions / codex_responses /
-    anthropic_messages). No-op for every other provider.
-    """
+    """Build transport kwargs and add any provider-configured conversation-affinity headers."""
     from agent.opencode_affinity import merge_session_affinity_headers
 
     kwargs = _build_api_kwargs_for_mode(agent, api_messages, tools_for_api)
@@ -1501,6 +1493,13 @@ def build_api_kwargs(agent, api_messages: list, tools_for_api: list | None = Non
 def _build_api_kwargs_for_mode(agent, api_messages: list, tools_for_api: list | None = None) -> dict:
     # One-shot continuation override — consumed exactly once, on the FIRST
     # request this call builds (only one api_mode branch runs per invocation).
+    if agent.api_mode == "four_wire":
+        cap = _consume_ephemeral_max_output(agent)
+        return {"model": agent.model, "messages": api_messages,
+                "tools": agent.tools if tools_for_api is None else tools_for_api,
+                "max_tokens": agent.max_tokens if cap is None else cap,
+                "temperature": agent.request_overrides.get("temperature"),
+                "thinking": agent.request_overrides.get("thinking")}
     reasoning_config = _reasoning_config_for_wire(agent)
     if tools_for_api is None:
         tools_for_api = agent.tools
@@ -1679,7 +1678,7 @@ def build_assistant_message(agent, assistant_message, finish_reason: str) -> dic
     # (reconstruction reorders signed blocks -> HTTP 400); codex_* items are
     # the encrypted reasoning / exact message items Responses prefix caching
     # needs.
-    for attr in ("anthropic_content_blocks", "bedrock_content_blocks", "codex_reasoning_items", "codex_message_items"):
+    for attr in ("anthropic_content_blocks", "bedrock_content_blocks", "gemini_parts", "codex_reasoning_items", "codex_message_items"):
         value = getattr(assistant_message, attr, None)
         if value:
             msg[attr] = value
@@ -3911,12 +3910,12 @@ class _StreamingCall(StreamingWaitMonitor):
 
 
 def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=None):
-    """Streaming variant of _interruptible_api_call: fires the delta callbacks per
-    text token (tool-call turns suppress them) and returns a SimpleNamespace in
-    the non-streaming response shape. codex_responses delegates to the already-
-    streaming codex runner; cron turns and delegated children run inline."""
+    """Deliver streaming callbacks and return the same response shape as the non-streaming path."""
     if agent._interrupt_requested:
         raise InterruptedError("Agent interrupted before streaming API call")
+    if agent.api_mode == "four_wire":
+        from agent.transports.four_wire import dispatch
+        return dispatch(agent, api_kwargs, stream=True, on_first_delta=on_first_delta)
     if agent.api_mode == "codex_responses":
         return _stream_codex_passthrough(agent, api_kwargs, on_first_delta)
     if agent.api_mode == "bedrock_converse":

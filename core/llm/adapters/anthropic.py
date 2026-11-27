@@ -1,0 +1,177 @@
+"""Anthropic Messages with ordered signed content blocks and explicit cache breakpoints."""
+
+import json
+from collections.abc import Iterable, Iterator
+
+from ..types import (
+    Json,
+    NormalizedRequest,
+    NormalizedResponse,
+    StreamEvent,
+    UsageMetrics,
+    tool_call,
+)
+
+
+def _block(part: Json) -> Json:
+    if part["type"] != "image_url":
+        return dict(part)
+    url = part["image_url"]["url"]
+    if url.startswith("data:"):
+        mime, data = url[5:].split(";base64,", 1)
+        source = {"type": "base64", "media_type": mime, "data": data}
+    else:
+        source = {"type": "url", "url": url}
+    return {"type": "image", "source": source}
+
+
+def _blocks(msg: Json) -> list[Json]:
+    content = msg.get("content")
+    if msg.get("anthropic_content_blocks"):
+        blocks = [dict(b) for b in msg["anthropic_content_blocks"]]
+    elif msg["role"] == "tool":
+        result = [_block(p) for p in content] if isinstance(content, list) else content
+        blocks = [
+            {
+                "type": "tool_result",
+                "tool_use_id": msg["tool_call_id"],
+                "content": result,
+            }
+        ]
+    else:
+        blocks = [_block(p) for p in content] if isinstance(content, list) else []
+        if isinstance(content, str) and content:
+            blocks.append({"type": "text", "text": content})
+        for call in msg.get("tool_calls", []):
+            fn = call["function"]
+            blocks.append(
+                {
+                    "type": "tool_use",
+                    "id": call["id"],
+                    "name": fn["name"],
+                    "input": json.loads(fn["arguments"]),
+                }
+            )
+    if blocks and "cache_control" in msg:
+        blocks[-1]["cache_control"] = msg["cache_control"]
+    return blocks
+
+
+class AnthropicAdapter:
+    version = "v1"
+    auth_header = "x-api-key"
+    default_headers = {"anthropic-version": "2023-06-01"}
+
+    def request(
+        self, request: NormalizedRequest, model: str, stream: bool
+    ) -> tuple[str, Json]:
+        system, messages = [], []
+        for msg in request.messages:
+            blocks = _blocks(msg)
+            if msg["role"] in ("system", "developer"):
+                system.extend(blocks)
+                continue
+            role = "user" if msg["role"] == "tool" else msg["role"]
+            if messages and messages[-1]["role"] == role:
+                messages[-1]["content"].extend(blocks)
+            else:
+                messages.append({"role": role, "content": blocks})
+        body = {
+            "model": model,
+            "stream": stream,
+            "messages": messages,
+            "max_tokens": request.max_tokens
+            if request.max_tokens is not None
+            else 4096,
+        }
+        if system:
+            body["system"] = system
+        if request.tools:
+            tools = []
+            for tool in request.tools:
+                fn = tool["function"]
+                item = {
+                    "name": fn["name"],
+                    "description": fn.get("description", ""),
+                    "input_schema": fn.get("parameters", {"type": "object"}),
+                }
+                if "cache_control" in tool:
+                    item["cache_control"] = tool["cache_control"]
+                tools.append(item)
+            body["tools"] = tools
+        if request.thinking is not None:
+            body["thinking"] = request.thinking
+        if request.temperature is not None:
+            body["temperature"] = request.temperature
+        return "messages", body
+
+    def parse(self, body: Json) -> NormalizedResponse:
+        blocks = body["content"]
+        text = "".join(b["text"] for b in blocks if b["type"] == "text")
+        thoughts = "".join(b["thinking"] for b in blocks if b["type"] == "thinking")
+        calls = [
+            tool_call(b["id"], b["name"], b["input"])
+            for b in blocks
+            if b["type"] == "tool_use"
+        ]
+        raw = body.get("usage") or {}
+        cached = raw.get("cache_read_input_tokens", 0)
+        created = raw.get("cache_creation_input_tokens", 0)
+        inputs = raw.get("input_tokens", 0) + cached + created
+        outputs = raw.get("output_tokens", 0)
+        thoughts_used = (raw.get("output_tokens_details") or {}).get(
+            "thinking_tokens", 0
+        )
+        stop = {
+            "max_tokens": "length",
+            "tool_use": "tool_calls",
+            "refusal": "content_filter",
+        }.get(body.get("stop_reason"), "stop")
+        return NormalizedResponse(
+            text,
+            calls,
+            thoughts,
+            UsageMetrics(
+                inputs, outputs, inputs + outputs, cached, thoughts_used, created
+            ),
+            stop,
+            {"anthropic_content_blocks": blocks},
+            body.get("model", ""),
+        )
+
+    def events(self, frames: Iterable[Json]) -> Iterator[StreamEvent]:
+        blocks, arguments, message = {}, {}, {}
+        for frame in frames:
+            kind = frame["type"]
+            if kind == "message_start":
+                message = frame["message"]
+            elif kind == "content_block_start":
+                blocks[frame["index"]] = frame["content_block"]
+            elif kind == "content_block_delta":
+                index, delta = frame["index"], frame["delta"]
+                block = blocks[index]
+                field = {
+                    "text_delta": "text",
+                    "thinking_delta": "thinking",
+                    "signature_delta": "signature",
+                }.get(delta["type"])
+                if field:
+                    block[field] = block.get(field, "") + delta[field]
+                    if field != "signature":
+                        yield StreamEvent(
+                            "text" if field == "text" else "reasoning", delta[field]
+                        )
+                elif delta["type"] == "input_json_delta":
+                    arguments.setdefault(index, []).append(delta["partial_json"])
+            elif kind == "content_block_stop":
+                index = frame["index"]
+                if index in arguments:
+                    blocks[index]["input"] = json.loads("".join(arguments.pop(index)))
+            elif kind == "message_delta":
+                message.update(frame["delta"])
+                message.setdefault("usage", {}).update(frame.get("usage") or {})
+            elif kind == "message_stop":
+                message["content"] = [blocks[i] for i in sorted(blocks)]
+                yield StreamEvent("done", response=self.parse(message))
+                return
+        raise EOFError("Incomplete Anthropic stream")
