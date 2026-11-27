@@ -213,7 +213,6 @@ cmd_codex_build() {
 
   GOCACHE="$GOCACHE_DIR" codex exec \
     -C "$workdir" \
-    --sandbox workspace-write \
     --approve-for-me \
     --add-dir "$GOCACHE_DIR" \
     -o "$report" \

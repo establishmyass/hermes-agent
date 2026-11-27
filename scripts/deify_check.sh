@@ -78,11 +78,11 @@ run_python() {
   fi
 
   if [ -n "${HERMES_PYTHON:-}" ] && [ -x "${HERMES_PYTHON}" ] && "${HERMES_PYTHON}" -c 'import pytest' 2>/dev/null; then
-    TZ=UTC LANG=C.UTF-8 PYTHONHASHSEED=0 "${HERMES_PYTHON}" -m pytest -q tests/deification
+    PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}" TZ=UTC LANG=C.UTF-8 PYTHONHASHSEED=0 "${HERMES_PYTHON}" -m pytest -q --noconftest -o addopts="" tests/deification
   elif python3 -c 'import pytest' 2>/dev/null; then
-    TZ=UTC LANG=C.UTF-8 PYTHONHASHSEED=0 python3 -m pytest -q tests/deification
+    PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}" TZ=UTC LANG=C.UTF-8 PYTHONHASHSEED=0 python3 -m pytest -q --noconftest -o addopts="" tests/deification
   else
-    TZ=UTC LANG=C.UTF-8 PYTHONHASHSEED=0 python3 -m unittest discover -s tests/deification -p 'test_*.py' -v
+    PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}" TZ=UTC LANG=C.UTF-8 PYTHONHASHSEED=0 python3 -m unittest discover -s tests/deification -p 'test_*.py' -v
   fi
 }
 
