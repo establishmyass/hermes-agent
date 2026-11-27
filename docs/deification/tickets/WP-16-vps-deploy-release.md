@@ -13,7 +13,7 @@ Assemble the turnkey, production-hardened VPS deployment stack unifying the root
 - **Base branch:** `deify/main` (after `WP-04`, `WP-06`, `WP-08`, `WP-11`, `WP-12`, `WP-15` merge)
 - **Working branch:** `deify/wp-16-vps-deploy-release`
 - **Files Allowed:**
-  - `deploy/Caddyfile` (automatic TLS, HSTS, strict CSP, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, rate limits, split routing: `/broker-auth/*` → Go Host Broker ONLY; `/api/*` + PWA static → rootless agent container)
+  - `deploy/Caddyfile` (automatic TLS, HSTS, strict CSP, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, rate limits, **strict origin isolation**: dedicated `approve.<domain>` → Go Host Broker `/run/agent-broker-auth/approve.sock` ONLY; `agent.<domain>` `/api/*` + PWA static → rootless agent container, with zero `/broker-auth/*` exposure on the PWA origin)
   - `deploy/compose.yaml` & `deploy/compose.tailscale.yaml` (directory bind mount `/run/agent-broker:/run/agent-broker`, read-only rootfs, `cap_drop: [ALL]`, `no-new-privileges`, optional `public`, `searxng`, `local-voice` profiles)
   - `deploy/install-broker.sh` (idempotent host installer for static `agent-broker` binary, `/etc/agent-broker/policy.yaml` `0640`, `/run/agent-broker` `0750`, `/var/log/agent-broker` `0750`, `systemd` unit + `agent-broker enroll-owner` bootstrap)
   - `deploy/README.md` (concise operator deployment, backup/restore, broker restart, and Tailscale/public switchover runbook)

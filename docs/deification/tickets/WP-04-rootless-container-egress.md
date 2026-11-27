@@ -22,7 +22,7 @@ Replace Hermes's monolithic 590-line image with a lean, hardened, multi-stage **
   - `deploy/compose.yaml`
   - `deploy/compose.tailscale.yaml` (optional private-mesh override)
   - `deploy/egress-firewall.sh` (iptables/nftables helper blocking `169.254.169.254/32`, link-local `169.254.0.0/16`, and host private admin ports from the container bridge subnet)
-  - `deploy/Caddyfile.example` (split routing: App traffic → container; `/broker-auth/*` → host broker ONLY)
+  - `deploy/Caddyfile.example` (origin-isolated split routing: PWA + `/api/*` on `https://agent.<domain>` → container; dedicated broker-exclusive origin `https://approve.<domain>` → host broker `/run/agent-broker-auth/approve.sock` ONLY, zero container bytes on approval origin)
   - `deploy/verify-container-hardening.sh` (automated `G-CONT-1` smoke & adversarial egress test script)
 - **Forbidden to touch:**
   - `broker/*`, `frontend/*`, `docs/deification/*`

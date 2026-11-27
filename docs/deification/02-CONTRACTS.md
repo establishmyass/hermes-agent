@@ -8,7 +8,7 @@
 
 ### A.1 Transport & Host Isolation
 - **Socket path (host):** `/run/agent-broker/broker.sock` lives in a dedicated directory owned by `broker:agent-container` (directory mode `0750`, socket mode `0660`). Bind-mount `/run/agent-broker:/run/agent-broker:ro` into the container (NEVER bind-mount the individual `.sock` file). The service preserves the directory on stop and atomically publishes the socket there on startup so clients reconnect by pathname after a disconnect. The host keeps the startup lock in a separate, unmounted directory owned by the broker with mode `0700` (default `/run/agent-broker-lock/broker.lock`, configurable with `--lock-file`).
-- **Framing:** Newline-delimited JSON-RPC 2.0 (max frame size `1 MiB`, hard read/write timeout `30s`, `systemd.logs` and `container.logs` capped at 65,536 encoded bytes including the envelope and newline, with `truncated: true` when text is cut).
+- **Framing:** Newline-delimited JSON-RPC 2.0 (max frame size `1 MiB`, hard read/write timeout `30s`; output-bearing responses `systemd.logs`, `container.logs`, `audit.tail`, and `host.exec` are capped at 65,536 encoded bytes including the JSON-RPC envelope and trailing newline, with `truncated: true` when output is trimmed).
 - **No ambient privilege leakage:** The broker reads its static policy from `/etc/agent-broker/policy.yaml` (owned `root:root`, mode `0640`, NOT mounted into the container). The container can NEVER modify broker policy.
 
 ### A.2 Privilege Tiers & Method Table
@@ -38,8 +38,8 @@ Even if an attacker achieves **full RCE inside the rootless container**, they MU
 
 1. Agent calls `vps_control` (Tier 2 method) → container sends `tier2.request_challenge(action_hash, summary, actor_user_id)` over Unix socket to Go Broker.
 2. Go Broker generates an ephemeral `approval_id` + single-use cryptographic `challenge` (TTL `120s`, bound strictly to `SHA256(canonical_json(method, params))`).
-3. Container notifies the Web PWA that `approval_id` is awaiting approval (displaying exact command/diff & `action_hash`).
-4. **Crucial Boundary:** The Owner's browser submits the WebAuthn assertion (or TOTP code + session binding) **directly to the Go Broker's isolated approval route** (routed by Caddy at `/broker-auth/approve`, NEVER proxied through the container!).
+3. Container notifies the Web PWA (`https://agent.<domain>`) that `approval_id` is awaiting approval and renders a link (`rel="noopener noreferrer"`) to the **dedicated, broker-exclusive HTTPS approval origin** (`https://approve.<domain>/broker-auth/challenge/{approval_id}`).
+4. **Crucial Browser Origin Isolation Boundary:** Caddy serves `https://approve.<domain>` **EXCLUSIVELY** from the Go Host Broker's `/run/agent-broker-auth/approve.sock` and **NEVER** serves a single byte of container HTML, JS, or Service Worker on that origin (preventing same-origin DOM/ServiceWorker hijacking under full container RCE). The Owner inspects the broker-rendered canonical action summary & `action_hash` on `https://approve.<domain>`, and submits the WebAuthn assertion (bound to `origin = https://approve.<domain>`, `rpId = approve.<domain>`) or RFC 6238 TOTP code + session binding directly to `https://approve.<domain>/broker-auth/approve`. Requests carrying the PWA origin are rejected with HTTP `403` and journaled.
 5. Go Broker verifies the WebAuthn signature / TOTP against `/etc/agent-broker/owner_credentials.json`, marks `approval_id` approved, and executes the exact hashed action (or returns a one-time execution receipt bound to `action_hash`).
 6. Every Tier 0/1/2 request, denial, and execution appends a hash-chained JSONL entry to `/var/log/agent-broker/audit.jsonl` (host-only writable).
 

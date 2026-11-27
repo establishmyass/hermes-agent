@@ -47,8 +47,8 @@ Your job is to adversarially audit `broker/`, `core/vps_client.py`, and `tests/d
    - Does `/etc/agent-broker/owner_credentials.json` enforce safe file ownership/permissions (rejecting world/group-readable `0644` or symlink traps)?
    - Can `host.file_patch` or `systemd.unit_write` overwrite `/etc/agent-broker/owner_credentials.json`, `/etc/agent-broker/policy.yaml`, or `/var/log/agent-broker/audit.jsonl` without explicit review/restrictions or atomic temp-file symlink safety?
 
-### C. Isolated HTTP Auth Listener (`/broker-auth/*`) & CSRF
-8. Does `/broker-auth/approve` enforce strict `Origin` / `Sec-Fetch-Site` checks, bounded request body sizes, timeouts, and security headers (`Cache-Control: no-store`, `X-Content-Type-Options: nosniff`)?
+### C. Isolated HTTP Auth Listener (`/broker-auth/*`) & Dedicated Approval Origin
+8. Does `/broker-auth/approve` enforce a **dedicated, broker-exclusive HTTPS approval origin** strictly distinct from the container PWA origin (`pwa_origin != origin`, rejecting requests carrying the PWA origin with `403`), strict `Origin` / `Sec-Fetch-Site` / `Host` checks, bounded request body sizes, timeouts, security headers (`Cache-Control: no-store`, `X-Content-Type-Options: nosniff`), and journal HTTP-layer `403` denials into `audit.jsonl`?
 9. Does it bind ONLY to a host loopback/Unix socket (never `0.0.0.0`)?
 10. Can a forged container request pass `"approved": true`, a guessed `approval_id`, or a valid Tier 1 `principal_token` to bypass Tier 2 host approval? MUST ALWAYS fail closed.
 

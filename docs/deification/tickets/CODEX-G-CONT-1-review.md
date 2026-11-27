@@ -29,8 +29,8 @@ Assume an attacker achieves arbitrary code execution inside the `agent` containe
 8. Verify the broker mount uses the restart-safe read-only directory bind mount `/run/agent-broker:/run/agent-broker:ro` (Contract A.1) and NOT a single stale `.sock` file bind mount.
 9. Verify optional profiles (`public`, `searxng`, `local-voice`) keep internal sidecars (`searxng`, `asr`, `tts`) off public host interfaces (`0.0.0.0`).
 
-### C. Caddy Split-Plane Routing (`deploy/Caddyfile.example`)
-10. Does Caddy route `/broker-auth/*` DIRECTLY to the host broker HTTP auth listener and NEVER proxy `/broker-auth/*` through the `agent` container?
+### C. Caddy Origin-Isolated Split-Plane Routing (`deploy/Caddyfile.example`)
+10. Does Caddy serve the dedicated broker approval origin (`approve.<domain>`) EXCLUSIVELY from the host broker Unix socket (`/run/agent-broker-auth/approve.sock`) with ZERO container HTML/JS/ServiceWorker bytes on that origin, and NEVER expose `/broker-auth/*` on the container PWA origin (`agent.<domain>`)?
 11. Does Caddy emit strict security headers (`Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, strict CSP) and prevent path-normalization tricks (e.g., `/%62roker-auth/...` or `//broker-auth/...`) from misrouting?
 
 ### D. Egress Firewall (`deploy/egress-firewall.sh`) — Self-Defense Without Operator Censorship

@@ -5,7 +5,7 @@
 ---
 
 ## 1. Objective
-Build the dedicated **Control-Plane & Operations Views** inside the React PWA (`frontend/`): Live Tier 2 Host Broker Approval Modal (submitting WebAuthn/TOTP directly to Caddy-routed `/broker-auth/approve`, NEVER through the container API!), CC-Switch LLM Provider & Failover Manager, Plugin Manager & Creator Mode Staging Review, VPS Status & Workspace File Browser, and Per-User/Workspace Usage & Audit Ledger.
+Build the dedicated **Control-Plane & Operations Views** inside the React PWA (`frontend/`): Live Tier 2 Host Broker Approval Queue & Handoff Card (deep-linking to the dedicated broker-exclusive HTTPS approval origin `https://approve.<domain>/broker-auth/challenge/{approval_id}` with `rel="noopener noreferrer"` so container-served JS NEVER shares an origin with host Passkey/TOTP verification!), CC-Switch LLM Provider & Failover Manager, Plugin Manager & Creator Mode Staging Review, VPS Status & Workspace File Browser, and Per-User/Workspace Usage & Audit Ledger.
 
 ---
 
@@ -23,6 +23,6 @@ Build the dedicated **Control-Plane & Operations Views** inside the React PWA (`
 ---
 
 ## 3. Security Invariants (`G-UI-1`)
-1. Tier 2 approval submission MUST target `/broker-auth/approve` on the same TLS origin (split-routed by Caddy directly to the Go Host Broker, bypassing the container entirely) and bind visibly to `action_hash` + `approval_id`.
+1. Tier 2 approval MUST hand off to the **dedicated, broker-exclusive HTTPS approval origin** (`VITE_BROKER_APPROVAL_ORIGIN`, e.g., `https://approve.<domain>/broker-auth/challenge/{approval_id}`, opened with `rel="noopener noreferrer"`), NEVER sharing the PWA origin with `/broker-auth/approve` and visibly displaying `action_hash` + `approval_id` for Owner cross-check.
 2. Zero raw LLM/ASR/TTS/plugin secrets ever rendered or cached in browser state (`localStorage` / `sessionStorage`).
 3. All views covered by Vitest unit/component tests; `scripts/deify_check.sh --frontend` and `vite build` pass cleanly.
