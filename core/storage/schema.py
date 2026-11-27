@@ -1,0 +1,338 @@
+"""SQLite WAL schema setup for multi-user RBAC workspaces.
+
+Handles connection setup, PRAGMAs, idempotent schema creation, and FTS5 indexing.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+from typing import Optional
+
+
+def setup_connection(db_path: str | Path) -> sqlite3.Connection:
+    """
+    Open or create a SQLite database with WAL mode and foreign keys enabled.
+
+    Args:
+        db_path: Path to the database file.
+
+    Returns:
+        sqlite3.Connection configured with WAL, foreign keys, and auto-vacuum.
+    """
+    conn = sqlite3.connect(str(db_path), timeout=30.0)
+    conn.row_factory = sqlite3.Row
+
+    # Enable essential PRAGMAs
+    # CRITICAL: Set auto_vacuum BEFORE creating any tables on fresh DB
+    conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA cache_size=10000")
+    conn.execute("PRAGMA temp_store=MEMORY")
+
+    return conn
+
+
+def create_tables(conn: sqlite3.Connection) -> None:
+    """
+    Create all required tables idempotently.
+
+    Args:
+        conn: sqlite3 connection with foreign_keys enabled.
+    """
+    cursor = conn.cursor()
+
+    # Users table
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        username TEXT UNIQUE NOT NULL,
+        display_name TEXT NOT NULL,
+        role TEXT NOT NULL CHECK (role IN ('owner', 'member', 'viewer')),
+        auth_credentials_json TEXT NOT NULL DEFAULT '{}',
+        totp_secret_enc TEXT,
+        token_budget_monthly INTEGER,
+        usd_budget_monthly REAL,
+        disabled_at REAL,
+        created_at REAL NOT NULL
+    )
+    """)
+
+    # Workspaces table
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS workspaces (
+        id TEXT PRIMARY KEY,
+        slug TEXT UNIQUE NOT NULL,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('personal', 'team', 'engagement')),
+        owner_user_id TEXT NOT NULL REFERENCES users(id),
+        root_path TEXT NOT NULL,
+        browser_profile_path TEXT NOT NULL,
+        memory_namespace TEXT NOT NULL,
+        default_model_group TEXT NOT NULL DEFAULT 'main',
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived', 'wiped')),
+        created_at REAL NOT NULL
+    )
+    """)
+
+    # Workspace members table
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS workspace_members (
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        workspace_role TEXT NOT NULL CHECK (workspace_role IN ('admin', 'editor', 'viewer')),
+        added_at REAL NOT NULL,
+        PRIMARY KEY (workspace_id, user_id)
+    )
+    """)
+
+    # Sessions table
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        title TEXT NOT NULL,
+        mode TEXT NOT NULL CHECK (mode IN ('solo', 'team_room')),
+        trigger_mode TEXT NOT NULL CHECK (trigger_mode IN ('always', 'mention')),
+        created_by_user_id TEXT NOT NULL REFERENCES users(id),
+        active_turn_lock_id TEXT,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL
+    )
+    """)
+
+    # Messages table
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS messages (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        workspace_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        role TEXT NOT NULL,
+        actor_user_id TEXT,
+        content_json TEXT NOT NULL,
+        content_text TEXT NOT NULL DEFAULT '',
+        tool_calls_json TEXT,
+        created_at REAL NOT NULL,
+        UNIQUE (session_id, seq)
+    )
+    """)
+
+    # Messages FTS5 virtual table
+    cursor.execute("""
+    CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+        content_text,
+        workspace_id UNINDEXED,
+        session_id UNINDEXED,
+        content='messages',
+        content_rowid='rowid'
+    )
+    """)
+
+    # Workspace memory table
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS workspace_memory (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        key TEXT NOT NULL,
+        content TEXT NOT NULL,
+        updated_by_user_id TEXT,
+        updated_at REAL NOT NULL,
+        UNIQUE (workspace_id, key)
+    )
+    """)
+
+    # Usage ledger table
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS usage_ledger (
+        id TEXT PRIMARY KEY,
+        session_id TEXT,
+        workspace_id TEXT NOT NULL,
+        actor_user_id TEXT,
+        provider_id TEXT NOT NULL,
+        model TEXT NOT NULL,
+        wire_style TEXT NOT NULL,
+        task TEXT NOT NULL DEFAULT 'main',
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+        reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+        estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
+        created_at REAL NOT NULL
+    )
+    """)
+
+    # Audit events table (append-only)
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS audit_events (
+        id TEXT PRIMARY KEY,
+        actor_user_id TEXT,
+        workspace_id TEXT,
+        category TEXT NOT NULL,
+        action TEXT NOT NULL,
+        target TEXT,
+        decision TEXT NOT NULL,
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        created_at REAL NOT NULL
+    )
+    """)
+
+    conn.commit()
+
+
+def create_triggers(conn: sqlite3.Connection) -> None:
+    """
+    Create SQLite triggers for audit immutability and FTS5 maintenance.
+
+    Args:
+        conn: sqlite3 connection.
+    """
+    cursor = conn.cursor()
+
+    # Audit events are immutable: prevent UPDATE and DELETE
+    cursor.execute("""
+    CREATE TRIGGER IF NOT EXISTS audit_events_no_update
+    BEFORE UPDATE ON audit_events
+    BEGIN
+        SELECT RAISE(ABORT, 'audit_events is immutable');
+    END
+    """)
+
+    cursor.execute("""
+    CREATE TRIGGER IF NOT EXISTS audit_events_no_delete
+    BEFORE DELETE ON audit_events
+    BEGIN
+        SELECT RAISE(ABORT, 'audit_events is immutable');
+    END
+    """)
+
+    # FTS5 triggers: keep messages_fts synchronized with messages table
+    cursor.execute("""
+    CREATE TRIGGER IF NOT EXISTS messages_ai
+    AFTER INSERT ON messages
+    BEGIN
+        INSERT INTO messages_fts(rowid, content_text, workspace_id, session_id)
+        VALUES (new.rowid, new.content_text, new.workspace_id, new.session_id);
+    END
+    """)
+
+    cursor.execute("""
+    CREATE TRIGGER IF NOT EXISTS messages_ad
+    AFTER DELETE ON messages
+    BEGIN
+        DELETE FROM messages_fts WHERE rowid = old.rowid;
+    END
+    """)
+
+    cursor.execute("""
+    CREATE TRIGGER IF NOT EXISTS messages_au
+    AFTER UPDATE ON messages
+    BEGIN
+        UPDATE messages_fts SET content_text = new.content_text
+        WHERE rowid = new.rowid;
+    END
+    """)
+
+    conn.commit()
+
+
+def create_indexes(conn: sqlite3.Connection) -> None:
+    """
+    Create indexes for common query patterns.
+
+    Args:
+        conn: sqlite3 connection.
+    """
+    cursor = conn.cursor()
+
+    # Workspace indexes
+    cursor.execute("""
+    CREATE INDEX IF NOT EXISTS idx_workspaces_owner
+    ON workspaces(owner_user_id)
+    """)
+
+    # Workspace members indexes
+    cursor.execute("""
+    CREATE INDEX IF NOT EXISTS idx_workspace_members_user
+    ON workspace_members(user_id)
+    """)
+
+    # Sessions indexes
+    cursor.execute("""
+    CREATE INDEX IF NOT EXISTS idx_sessions_workspace
+    ON sessions(workspace_id)
+    """)
+
+    # Messages indexes
+    cursor.execute("""
+    CREATE INDEX IF NOT EXISTS idx_messages_session
+    ON messages(session_id)
+    """)
+    cursor.execute("""
+    CREATE INDEX IF NOT EXISTS idx_messages_workspace
+    ON messages(workspace_id)
+    """)
+    cursor.execute("""
+    CREATE INDEX IF NOT EXISTS idx_messages_created
+    ON messages(created_at)
+    """)
+
+    # Workspace memory indexes
+    cursor.execute("""
+    CREATE INDEX IF NOT EXISTS idx_workspace_memory_workspace_key
+    ON workspace_memory(workspace_id, key)
+    """)
+
+    # Usage ledger indexes
+    cursor.execute("""
+    CREATE INDEX IF NOT EXISTS idx_usage_ledger_workspace
+    ON usage_ledger(workspace_id)
+    """)
+    cursor.execute("""
+    CREATE INDEX IF NOT EXISTS idx_usage_ledger_session
+    ON usage_ledger(session_id)
+    """)
+    cursor.execute("""
+    CREATE INDEX IF NOT EXISTS idx_usage_ledger_actor
+    ON usage_ledger(actor_user_id)
+    """)
+    cursor.execute("""
+    CREATE INDEX IF NOT EXISTS idx_usage_ledger_created
+    ON usage_ledger(created_at)
+    """)
+
+    # Audit events indexes
+    cursor.execute("""
+    CREATE INDEX IF NOT EXISTS idx_audit_events_workspace
+    ON audit_events(workspace_id)
+    """)
+    cursor.execute("""
+    CREATE INDEX IF NOT EXISTS idx_audit_events_actor
+    ON audit_events(actor_user_id)
+    """)
+    cursor.execute("""
+    CREATE INDEX IF NOT EXISTS idx_audit_events_created
+    ON audit_events(created_at)
+    """)
+
+    conn.commit()
+
+
+def initialize_database(db_path: str | Path) -> sqlite3.Connection:
+    """
+    Initialize a fresh SQLite database with schema and indexes.
+
+    Args:
+        db_path: Path to the database file.
+
+    Returns:
+        sqlite3.Connection ready for use.
+    """
+    conn = setup_connection(db_path)
+    create_tables(conn)
+    create_triggers(conn)
+    create_indexes(conn)
+    return conn
