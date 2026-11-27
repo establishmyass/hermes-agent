@@ -72,8 +72,8 @@ run_hygiene() {
 
 run_python() {
   step "Python core & deification verification"
-  if [ ! -d "tests/deification" ]; then
-    echo "No tests/deification/ directory yet — skipping."
+  if [ ! -d "tests/deification" ] || ! compgen -G "tests/deification/test_*.py" >/dev/null; then
+    echo "No tests/deification/test_*.py files yet — skipping."
     return 0
   fi
 

@@ -1,7 +1,8 @@
 """WP-00 baseline contract & clean-room privacy hygiene tests for the Deification fork.
 
 Stdlib-only (runs under both pytest and unittest) so WP-00 verification works
-before any heavy test venv is provisioned.
+both in the main integration tree and inside stripped clean-room snapshots
+(where docs/deification/ is intentionally absent).
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ _FORBIDDEN_CLEAN_ROOM_PATTERNS = (
 
 
 class DeificationBaselineTest(unittest.TestCase):
+    @unittest.skipUnless(DOCS_DIR.is_dir(), "docs/deification intentionally absent in clean-room snapshot")
     def test_canonical_blueprint_docs_exist(self) -> None:
         required = [
             "01-ARCHITECTURE.md",
@@ -47,6 +49,7 @@ class DeificationBaselineTest(unittest.TestCase):
             self.assertTrue(path.is_file(), f"Missing canonical doc: {path}")
             self.assertGreater(path.stat().st_size, 500, f"Doc looks empty: {path}")
 
+    @unittest.skipUnless(DOCS_DIR.is_dir(), "docs/deification intentionally absent in clean-room snapshot")
     def test_contracts_cover_all_four_subsystems(self) -> None:
         contracts = (DOCS_DIR / "02-CONTRACTS.md").read_text(encoding="utf-8")
         for heading in (
@@ -57,10 +60,12 @@ class DeificationBaselineTest(unittest.TestCase):
         ):
             self.assertIn(heading, contracts)
 
-    def test_check_script_present(self) -> None:
-        script = REPO_ROOT / "scripts" / "deify_check.sh"
-        self.assertTrue(script.is_file(), f"Missing harness script: {script}")
+    def test_check_and_dispatch_scripts_present(self) -> None:
+        for rel in ("scripts/deify_check.sh", "scripts/dispatch_lane.sh"):
+            script = REPO_ROOT / rel
+            self.assertTrue(script.is_file(), f"Missing pipeline script: {script}")
 
+    @unittest.skipUnless(DOCS_DIR.is_dir(), "docs/deification intentionally absent in clean-room snapshot")
     def test_wave1_and_wave2_handoff_tickets_exist(self) -> None:
         tickets_dir = DOCS_DIR / "tickets"
         required = (
@@ -79,6 +84,7 @@ class DeificationBaselineTest(unittest.TestCase):
             self.assertTrue(path.is_file(), f"Missing pipeline ticket: {path}")
             self.assertGreater(path.stat().st_size, 500, f"Ticket looks empty: {path}")
 
+    @unittest.skipUnless(DOCS_DIR.is_dir(), "docs/deification intentionally absent in clean-room snapshot")
     def test_clean_room_tickets_contain_no_sensitive_or_architecture_context(self) -> None:
         self.assertTrue(CLEAN_ROOM_DIR.is_dir(), "Missing clean-room tickets directory")
         ticket_files = sorted(CLEAN_ROOM_DIR.glob("*.md"))

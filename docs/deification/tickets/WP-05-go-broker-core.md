@@ -78,8 +78,8 @@ Implement behind clean Go interfaces so unit tests run hermetically without root
 - Each entry records: `seq`, `timestamp_utc`, `request_id`, `actor_user_id`, `actor_role`, `workspace_id`, `method`, `tier`, `target`, `decision` (`allow`|`deny`|`error`), `error_code`, `prev_hash`, `entry_hash` (`SHA256(prev_hash + canonical_entry_json)`).
 - Provide `VerifyChain(path string) error` function that detects any modified, deleted, or reordered line.
 
-### 3.5 Minimal Dependencies
-- Prefer Go standard library + minimal well-known YAML parser (`gopkg.in/yaml.v3`). Zero heavy frameworks.
+### 3.5 Minimal Dependencies (Zero External Modules Preferred)
+- **Zero third-party Go modules preferred** (Go standard library ONLY — support JSON policy and/or a strict minimal YAML-subset parser for `policy.yaml`, so `broker/` compiles and tests 100% offline inside a network-isolated sandbox with zero supply-chain attack surface on the bare VPS host!).
 - Must compile cleanly as a static Linux binary: `CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" ./cmd/agent-broker`.
 
 ---
