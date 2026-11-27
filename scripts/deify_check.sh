@@ -77,10 +77,11 @@ run_python() {
     return 0
   fi
 
+  # Run from tests/deification to use isolated pytest.ini and avoid parent conftest.py
   if [ -n "${HERMES_PYTHON:-}" ] && [ -x "${HERMES_PYTHON}" ] && "${HERMES_PYTHON}" -c 'import pytest' 2>/dev/null; then
-    TZ=UTC LANG=C.UTF-8 PYTHONHASHSEED=0 "${HERMES_PYTHON}" -m pytest -q tests/deification
+    (cd tests/deification && TZ=UTC LANG=C.UTF-8 PYTHONHASHSEED=0 "${HERMES_PYTHON}" -m pytest -q)
   elif python3 -c 'import pytest' 2>/dev/null; then
-    TZ=UTC LANG=C.UTF-8 PYTHONHASHSEED=0 python3 -m pytest -q tests/deification
+    (cd tests/deification && TZ=UTC LANG=C.UTF-8 PYTHONHASHSEED=0 python3 -m pytest -q)
   else
     TZ=UTC LANG=C.UTF-8 PYTHONHASHSEED=0 python3 -m unittest discover -s tests/deification -p 'test_*.py' -v
   fi
