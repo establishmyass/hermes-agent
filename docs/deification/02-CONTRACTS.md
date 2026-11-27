@@ -7,7 +7,7 @@
 ## Contract A — Go VPS Host Broker (Unix Socket RPC & Tier 2 Auth)
 
 ### A.1 Transport & Host Isolation
-- **Socket path (host):** `/run/agent-broker/broker.sock` (bind-mounted read-write into container at `/run/agent-broker/broker.sock`; parent directory owned by `broker:agent-container`, mode `0750`, socket `0660`).
+- **Socket path (host):** `/run/agent-broker/broker.sock` lives in a dedicated directory owned by `broker:agent-container` (directory mode `0750`, socket mode `0660`). Bind-mount `/run/agent-broker:/run/agent-broker:ro` into the container. The service preserves the directory on stop and atomically publishes the socket there on startup. Clients reconnect by pathname after a disconnect.
 - **Framing:** Newline-delimited JSON-RPC 2.0 (max frame size `1 MiB`, hard read/write timeout `30s`, streaming logs capped at `64 KiB/chunk`).
 - **No ambient privilege leakage:** The broker reads its static policy from `/etc/agent-broker/policy.yaml` (owned `root:root`, mode `0640`, NOT mounted into the container). The container can NEVER modify broker policy.
 
@@ -16,8 +16,22 @@
 | Tier | Policy | RPC Methods | Approval Requirement |
 | :--- | :--- | :--- | :--- |
 | **Tier 0** *(Read-Only)* | Auto-allow (Owner & allowed Members) | `host.metrics`, `systemd.status`, `systemd.logs`, `container.list`, `container.logs`, `audit.tail` | None (logged). |
-| **Tier 1** *(Allowlisted Ops)* | Auto-allow (`Owner` role only) + immutable audit | `systemd.restart(unit)`, `container.start/stop/restart(id)`, `container.deploy(stack)`, `proxy.reload()`, `script.run(preset_name, args)` | Static allowlist check in `/etc/agent-broker/policy.yaml` (containers restricted to label `managed-by=deified-agent`; units restricted to explicit allowlist). |
+| **Tier 1** *(Allowlisted Ops)* | Auto-allow (`Owner` role only) + immutable audit | `systemd.restart(unit)`, `container.start/stop/restart(id)`, `container.deploy(stack)`, `proxy.reload()`, `script.run(preset_name, args)` | Host-signed Tier 1 owner assertion plus static allowlist check in `/etc/agent-broker/policy.yaml` (containers restricted to label `managed-by=deified-agent`; units restricted to explicit allowlist). |
 | **Tier 2** *(Privileged / Arbitrary)* | **Deny by default** unless accompanied by valid host-issued approval token | `host.exec(argv, cwd, timeout)`, `host.file_patch(path, diff)`, `firewall.apply(rule)`, `systemd.unit_write(unit, content)` | **Host-Verified WebAuthn Passkey or TOTP Challenge** (see A.3). |
+
+#### Tier 1 owner assertions
+
+A trusted host issuer authenticates the owner and signs the requested operation. Configure `tier1_hmac_key_file` with the absolute path to a file directly under `/etc/agent-broker/` containing 32 random bytes. Use a root-owned `0640` or stricter file, grant the broker read access, and keep the key off the agent container. Omitting the setting disables Tier 1 mutations.
+
+The issuer sets `actor_role` to `owner` and supplies `params.tier1_owner_token` as `<expiry>.<hex HMAC-SHA256>`. Expiry is decimal Unix time in seconds and must be in the next 120 seconds. Compute the MAC over a UTF-8 JSON array of strings encoded with Go's compact `encoding/json.Marshal` (including HTML escaping), in this order:
+
+```text
+["agent-broker/tier1/v1", expiry, raw_json_rpc_id, method, actor_user_id, workspace_id, unit, container_id, preset_name, ...script_args]
+```
+
+Use the exact JSON literal for the RPC ID (including quotes for a string ID), empty strings for unused target fields, and one array element per script argument in order. The assertion authorizes that exact request until expiry. Repeating it within that window can repeat the operation.
+
+The broker journals an `allow` before dispatch and a `completed` or `failed` entry with the same `request_id` and RPC `error_code` afterward (zero on success). A lone authorization leaves the outcome unknown. `audit.tail` returns the newest complete records that fit in a 65,536-byte NDJSON response and sets `truncated` when it drops older requested records.
 
 ### A.3 Forgery-Resistant Tier 2 Approval Flow
 Even if an attacker achieves **full RCE inside the rootless container**, they MUST NOT be able to forge a Tier 2 approval:
@@ -39,6 +53,8 @@ Even if an attacker achieves **full RCE inside the rootless container**, they MU
   "params": {
     "unit": "caddy.service",
     "actor_user_id": "usr_owner_1",
+    "actor_role": "owner",
+    "tier1_owner_token": "<expiry>.<host-generated-mac>",
     "workspace_id": "ws_ops_1",
     "approval_id": null
   }

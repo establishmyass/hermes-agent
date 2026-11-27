@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log"
 	"slices"
+	"time"
 	"unicode/utf8"
 
 	"agent-broker/internal/audit"
@@ -29,9 +30,10 @@ type Operations interface {
 	Prepare(context.Context, string, policy.Params) (ops.Action, error)
 }
 type Handler struct {
-	Policy *policy.Config
-	Ops    Operations
-	Audit  *audit.Log
+	Policy         *policy.Config
+	Ops            Operations
+	Audit          Journal
+	writer, reader chan struct{}
 }
 
 type Error struct {
@@ -45,25 +47,36 @@ type Response struct {
 	Error   *Error          `json:"error,omitempty"`
 }
 type call struct {
-	id    json.RawMessage
-	event audit.Event
-	h     *Handler
+	id        json.RawMessage
+	event     audit.Event
+	h         *Handler
+	ctx       context.Context
+	executing bool
 }
 
-func (h *Handler) begin() call { return call{h: h, event: audit.Event{Tier: -1}} }
+func (h *Handler) begin(ctx context.Context) call {
+	return call{h: h, ctx: ctx, event: audit.Event{Tier: -1}}
+}
 
 func (c *call) journal(decision string, code int) bool {
 	c.event.Decision, c.event.ErrorCode = decision, code
-	if err := c.h.Audit.Append(c.event); err != nil {
-		log.Printf("audit append failed: %v", err)
-		return false
-	}
-	return true
+	event := c.event
+	_, err := waitForIO(c.ctx, c.h.writer, func() (struct{}, error) {
+		err := c.h.Audit.Append(event)
+		if err != nil {
+			log.Printf("audit append failed: %v", err)
+		}
+		return struct{}{}, err
+	})
+	return err == nil
 }
 func (c *call) fail(code int, message string) Response {
 	decision := "deny"
 	if code == internalError {
 		decision = "error"
+	}
+	if c.executing {
+		decision = "failed"
 	}
 	if !c.journal(decision, code) {
 		code, message = internalError, "Audit unavailable"
@@ -71,8 +84,8 @@ func (c *call) fail(code int, message string) Response {
 	return Response{Version: "2.0", ID: c.id, Error: &Error{code, message}}
 }
 
-func (h *Handler) reject(code int, message string) Response {
-	c := h.begin()
+func (h *Handler) reject(ctx context.Context, code int, message string) Response {
+	c := h.begin(ctx)
 	return c.fail(code, message)
 }
 
@@ -187,7 +200,7 @@ func params(fields map[string]json.RawMessage, m policy.Method, p *policy.Params
 }
 
 func (h *Handler) Handle(ctx context.Context, frame []byte) Response {
-	c := h.begin()
+	c := h.begin(ctx)
 	if !utf8.Valid(frame) || !json.Valid(frame) {
 		return c.fail(parseError, "Parse error")
 	}
@@ -235,28 +248,48 @@ func (h *Handler) Handle(ctx context.Context, frame []byte) Response {
 	if m.Tier == 2 {
 		return c.fail(approvalRequired, "APPROVAL_REQUIRED")
 	}
+	var token string
+	if m.Tier == 1 {
+		token = str(fields["tier1_owner_token"])
+		delete(fields, "tier1_owner_token")
+	}
 	if !ok || !params(fields, m, &p) {
 		return c.fail(invalidParams, "Invalid params")
 	}
-	if h.Policy.Authorize(name, p) != nil {
+	if h.Policy.Authorize(name, p, id, token) != nil {
 		return c.fail(policyDenied, "POLICY_DENIED")
 	}
 	var result any
 	var err error
 	if name == "audit.tail" {
-		result, err = h.Audit.Tail(ctx, p.Lines)
+		// Include the escaped RPC id, envelope and trailing newline in the wire budget.
+		empty, _ := json.Marshal(Response{Version: "2.0", ID: id, Result: json.RawMessage("0")})
+		overhead := len(empty) - len("0") + len("\n")
+		result, err = waitForIO(ctx, h.reader, func() (audit.Tail, error) {
+			return h.Audit.Tail(ctx, p.Lines, audit.MaxTailBytes-overhead)
+		})
 	} else {
+		// Leave time for a durable outcome, including when the action times out.
+		actionCtx := ctx
+		if deadline, ok := ctx.Deadline(); ok {
+			var cancel context.CancelFunc
+			actionCtx, cancel = context.WithDeadline(ctx, deadline.Add(-min(time.Until(deadline)/5, 100*time.Millisecond)))
+			defer cancel()
+		}
 		var action ops.Action
-		action, err = h.Ops.Prepare(ctx, name, p)
+		action, err = h.Ops.Prepare(actionCtx, name, p)
 		if err == nil {
-			if ctx.Err() != nil {
+			if actionCtx.Err() != nil {
 				return c.fail(internalError, "Request timed out")
 			}
 			// Refuse to start a mutation until its authorization is durable.
 			if m.Tier == 1 && !c.journal("allow", 0) {
 				return Response{Version: "2.0", ID: id, Error: &Error{internalError, "Audit unavailable"}}
 			}
-			result, err = action(ctx)
+			c.executing = m.Tier == 1
+			if err = actionCtx.Err(); err == nil {
+				result, err = action(actionCtx)
+			}
 		}
 	}
 	if errors.Is(err, policy.ErrDenied) {
@@ -268,7 +301,11 @@ func (h *Handler) Handle(ctx context.Context, frame []byte) Response {
 	if err != nil {
 		return c.fail(internalError, "Host operation failed")
 	}
-	if m.Tier == 0 && !c.journal("allow", 0) {
+	decision := "allow"
+	if c.executing {
+		decision = "completed"
+	}
+	if !c.journal(decision, 0) {
 		return Response{Version: "2.0", ID: id, Error: &Error{internalError, "Audit unavailable"}}
 	}
 	return Response{Version: "2.0", ID: id, Result: result}

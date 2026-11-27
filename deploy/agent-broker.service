@@ -5,7 +5,7 @@ After=local-fs.target
 [Service]
 Type=exec
 # Provision the broker user and agent-container group on the host. Give broker
-# read/traverse ACLs for the root:root 0640 policy and its parent, access to
+# read/traverse ACLs for the root:root 0640 policy, HMAC key and parent, access to
 # the selected engine socket, and polkit authorization for the configured
 # systemd units/verbs. Preset executables must also be root-owned.
 # Set policy peer IDs to the UID and primary GID seen by the host kernel.
@@ -15,6 +15,8 @@ SupplementaryGroups=systemd-journal
 ExecStart=/usr/local/sbin/agent-broker
 RuntimeDirectory=agent-broker
 RuntimeDirectoryMode=0750
+# A running container pins this directory across broker stops and starts.
+RuntimeDirectoryPreserve=yes
 LogsDirectory=agent-broker
 LogsDirectoryMode=0700
 UMask=0077

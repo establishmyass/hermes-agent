@@ -4,6 +4,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -44,13 +48,14 @@ func (f testOps) Prepare(ctx context.Context, name string, p policy.Params) (ops
 }
 
 type fixture struct {
+	key    []byte
 	path   string
 	log    *audit.Log
 	runner *fixtureRunner
 	end    func()
 }
 
-func setup(t *testing.T, peers PeerChecker, timeout time.Duration, limit int, override Operations) fixture {
+func setup(t *testing.T, peers PeerChecker, timeout time.Duration, limit int, override Operations, configure ...func(*Server)) fixture {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "wp05-")
 	if err != nil {
@@ -62,9 +67,22 @@ func setup(t *testing.T, peers PeerChecker, timeout time.Duration, limit int, ov
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { l.Close() })
-	c, err := policy.Parse([]byte(fmt.Sprintf(`{"allowed_peer_uids":[%d],"allowed_peer_gids":[%d],
-		"tier0_allowed_members":["usr_granted"],"tier1_allowed_units":["fixture.service"],
-		"tier1_preset_scripts":{"check":{"path":"/opt/check","allowed_args_regex":"[a-z]+","timeout_sec":1}}}`, os.Getuid(), os.Getgid())))
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(dir, "tier1.key")
+	if err := os.WriteFile(keyPath, key, 0600); err != nil {
+		t.Fatal(err)
+	}
+	policyPath := filepath.Join(dir, "policy.yaml")
+	data := []byte(fmt.Sprintf(`{"allowed_peer_uids":[%d],"allowed_peer_gids":[%d],
+		"tier1_hmac_key_file":%q,"tier0_allowed_members":["usr_granted"],"tier1_allowed_units":["fixture.service"],
+		"tier1_preset_scripts":{"check":{"path":"/opt/check","allowed_args_regex":"[a-z]+","timeout_sec":1}}}`, os.Getuid(), os.Getgid(), keyPath))
+	if err := os.WriteFile(policyPath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := policy.Load(policyPath, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,22 +91,31 @@ func setup(t *testing.T, peers PeerChecker, timeout time.Duration, limit int, ov
 	if override == nil {
 		override = host
 	}
-	ln, err := Listen(filepath.Join(dir, "broker.sock"), os.Getgid())
+	path := filepath.Join(dir, "broker.sock")
+	server := Server{Handler: NewHandler(c, override, l), Peers: peers, Timeout: timeout, MaxConnections: limit}
+	for _, change := range configure {
+		change(&server)
+	}
+	return fixture{key: key, path: path, log: l, runner: r, end: serve(t, path, server)}
+}
+
+func serve(t *testing.T, path string, server Server) func() {
+	t.Helper()
+	ln, err := Listen(path, os.Getgid())
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	server := Server{Handler: &Handler{Policy: c, Ops: override, Audit: l}, Peers: peers, Timeout: timeout, MaxConnections: limit}
 	go func() {
 		defer close(done)
 		if err := server.Serve(ctx, ln); err != nil {
 			t.Error(err)
 		}
 	}()
-	f := fixture{path: ln.path, log: l, runner: r, end: func() { cancel(); <-done }}
-	t.Cleanup(f.end)
-	return f
+	end := func() { cancel(); <-done }
+	t.Cleanup(end)
+	return end
 }
 
 type client struct {
@@ -137,6 +164,16 @@ func (c client) send(t *testing.T, id int, method string, params map[string]any,
 	return resp
 }
 
+func ownerToken(key []byte, id, method string, params map[string]any, exp int64) string {
+	text := func(name string) string { v, _ := params[name].(string); return v }
+	scope := []string{"agent-broker/tier1/v1", fmt.Sprint(exp), id, method, text("actor_user_id"), text("workspace_id"), text("unit"), text("id"), text("preset_name")}
+	args, _ := params["args"].([]string)
+	body, _ := json.Marshal(append(scope, args...))
+	mac := hmac.New(sha256.New, key)
+	mac.Write(body)
+	return fmt.Sprint(exp) + "." + hex.EncodeToString(mac.Sum(nil))
+}
+
 func TestSocketPolicyAndAudit(t *testing.T) {
 	f := setup(t, KernelPeer{}, 3*time.Second, 4, nil)
 	c := f.connect(t)
@@ -147,6 +184,11 @@ func TestSocketPolicyAndAudit(t *testing.T) {
 		params := map[string]any{"actor_user_id": "usr_granted", "actor_role": role, "workspace_id": "ws_test", "approval_id": nil}
 		for k, v := range args {
 			params[k] = v
+		}
+		if m, _ := policy.Lookup(name); m.Tier == 1 {
+			if _, set := params["tier1_owner_token"]; !set {
+				params["tier1_owner_token"] = ownerToken(f.key, fmt.Sprint(id), name, params, time.Now().Unix()+60)
+			}
 		}
 		before := f.runner.count()
 		c.send(t, id, name, params, code)
@@ -159,6 +201,7 @@ func TestSocketPolicyAndAudit(t *testing.T) {
 			call(method, "owner", map[string]any{"unit": bad}, policyDenied, 0)
 		}
 	}
+	call("systemd.restart", "owner", map[string]any{"unit": "fixture.service", "tier1_owner_token": nil}, policyDenied, 0)
 	call("systemd.restart", "owner", map[string]any{"unit": "other.service"}, policyDenied, 0)
 	for _, role := range []string{"member", "viewer", ""} {
 		call("systemd.restart", role, map[string]any{"unit": "fixture.service"}, policyDenied, 0)
@@ -189,15 +232,19 @@ func TestSocketPolicyAndAudit(t *testing.T) {
 	if result["chain_ok"] != true || len(result["entries"].([]any)) != 2 {
 		t.Fatal(result)
 	}
-	tail, err := f.log.Tail(context.Background(), 200)
-	if err != nil || !tail.ChainOK || len(tail.Entries) != id {
+	tail, err := f.log.Tail(context.Background(), 200, 65536)
+	if err != nil || !tail.ChainOK || len(tail.Entries) != id+2 {
 		t.Fatalf("%d audit entries for %d calls, %v", len(tail.Entries), id, err)
 	}
-	for i, row := range tail.Entries {
-		if row.RequestID != fmt.Sprint(i+1) || row.Actor == "" || row.Workspace == "" || row.Method == "" {
+	request := 0
+	for _, row := range tail.Entries {
+		if row.Decision != "completed" {
+			request++
+		}
+		if row.RequestID != fmt.Sprint(request) || row.Actor == "" || row.Workspace == "" || row.Method == "" {
 			t.Fatal(row)
 		}
-		if (row.ErrorCode == 0 && row.Decision != "allow") || (row.ErrorCode != 0 && row.Decision != "deny") {
+		if (row.ErrorCode == 0 && row.Decision != "allow" && row.Decision != "completed") || (row.ErrorCode != 0 && row.Decision != "deny") {
 			t.Fatal(row)
 		}
 	}
@@ -238,7 +285,7 @@ func TestFrameErrorsAndSlowReader(t *testing.T) {
 	if _, err := slow.reader.ReadByte(); err != io.EOF {
 		t.Fatalf("slow connection still open: %v", err)
 	}
-	tail, err := f.log.Tail(context.Background(), 200)
+	tail, err := f.log.Tail(context.Background(), 200, 65536)
 	if err != nil || !tail.ChainOK || len(tail.Entries) != 7 {
 		t.Fatalf("missing framing audit: %+v %v", tail, err)
 	}
@@ -267,7 +314,7 @@ func TestPeerDeniedBeforeReading(t *testing.T) {
 	for _, peer := range []wrongPeer{{uint32(os.Getuid() + 1), uint32(os.Getgid())}, {uint32(os.Getuid()), uint32(os.Getgid() + 1)}} {
 		f := setup(t, peer, time.Second, 1, nil)
 		f.connect(t).reply(t, policyDenied)
-		tail, err := f.log.Tail(context.Background(), 1)
+		tail, err := f.log.Tail(context.Background(), 1, 65536)
 		if err != nil || len(tail.Entries) != 1 || tail.Entries[0].Decision != "deny" {
 			t.Fatal(tail, err)
 		}
@@ -381,8 +428,54 @@ func TestAuditFailurePreventsMutation(t *testing.T) {
 	if err := os.WriteFile(path, []byte("damage"), 0640); err != nil {
 		t.Fatal(err)
 	}
-	c.send(t, 1, "systemd.restart", map[string]any{"actor_user_id": "usr", "actor_role": "owner", "workspace_id": "ws", "unit": "fixture.service"}, internalError)
+	params := map[string]any{"actor_user_id": "usr", "actor_role": "owner", "workspace_id": "ws", "unit": "fixture.service"}
+	params["tier1_owner_token"] = ownerToken(f.key, "1", "systemd.restart", params, time.Now().Unix()+60)
+	c.send(t, 1, "systemd.restart", params, internalError)
 	if f.runner.count() != 0 {
 		t.Fatal("executed with unavailable audit")
+	}
+}
+
+func TestAuditTailWireBudget(t *testing.T) {
+	f := setup(t, KernelPeer{}, 3*time.Second, 2, nil)
+	for i := 1; i <= 200; i++ {
+		err := f.log.Append(audit.Event{RequestID: fmt.Sprint(i), Actor: "usr_operator", Workspace: "ws_operations", Role: "owner", Method: "systemd.restart", Target: "web<&>.service", Tier: 1, Decision: "completed"})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := f.connect(t)
+	id := strings.Repeat("<", 40)
+	err := json.NewEncoder(c.Conn).Encode(map[string]any{"jsonrpc": "2.0", "id": id, "method": "audit.tail", "params": map[string]any{"actor_user_id": "usr", "actor_role": "owner", "workspace_id": "ws", "max_lines": 200}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	line, err := c.reader.ReadBytes('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(line) > 65536 {
+		t.Fatalf("audit.tail wrote %d bytes", len(line))
+	}
+	var resp struct {
+		ID     string
+		Result struct {
+			Entries   []audit.Record
+			ChainOK   bool `json:"chain_ok"`
+			Truncated bool
+		}
+	}
+	if err := json.Unmarshal(line, &resp); err != nil {
+		t.Fatal(err)
+	}
+	rows := resp.Result.Entries
+	if resp.ID != id || !resp.Result.ChainOK || !resp.Result.Truncated || len(rows) == 0 || len(rows) >= 200 {
+		t.Fatalf("invalid tail: %d entries", len(rows))
+	}
+	for i, row := range rows {
+		if row.Seq != uint64(201-len(rows)+i) || row.Target != "web<&>.service" || i > 0 && row.PrevHash != rows[i-1].Hash {
+			t.Fatal(row)
+		}
 	}
 }

@@ -45,7 +45,7 @@ func run() error {
 		return err
 	}
 	defer ln.Close()
-	s := rpc.Server{Handler: &rpc.Handler{Policy: c, Ops: host, Audit: journal}, Peers: rpc.KernelPeer{}, Timeout: *timeout, MaxConnections: *maxConn}
+	s := rpc.Server{Handler: rpc.NewHandler(c, host, journal), Peers: rpc.KernelPeer{}, Timeout: *timeout, MaxConnections: *maxConn}
 	return s.Serve(ctx, ln)
 }
 

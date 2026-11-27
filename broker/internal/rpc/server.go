@@ -64,17 +64,18 @@ func write(conn *net.UnixConn, resp Response, deadline time.Time) error {
 	return json.NewEncoder(conn).Encode(resp)
 }
 
-func (s *Server) connection(stop, work context.Context, conn *net.UnixConn) {
+func (s *Server) connection(stop, work context.Context, conn *net.UnixConn, deadline time.Time) {
 	reader := bufio.NewReaderSize(conn, 16<<10)
+	margin := min(s.Timeout/10, 100*time.Millisecond)
 	for {
-		deadline := time.Now().Add(s.Timeout)
-		if err := conn.SetReadDeadline(deadline); err != nil {
+		if err := conn.SetReadDeadline(deadline.Add(-2 * margin)); err != nil {
 			return
 		}
 		if stop.Err() != nil {
 			return
 		}
 		frame, err := readFrame(reader)
+		ctx, cancel := context.WithDeadline(work, deadline.Add(-margin))
 		if err != nil {
 			if stop.Err() == nil && err != io.EOF {
 				msg := "Incomplete frame"
@@ -82,17 +83,17 @@ func (s *Server) connection(stop, work context.Context, conn *net.UnixConn) {
 					msg = "Frame too large"
 				}
 				// A partial read may already have expired. Bound the final error write.
-				write(conn, s.Handler.reject(invalidRequest, msg), time.Now().Add(min(s.Timeout, 100*time.Millisecond)))
+				write(conn, s.Handler.reject(ctx, invalidRequest, msg), deadline)
 			}
+			cancel()
 			return
 		}
-		// Reserve time in the same request budget to report operation timeouts.
-		ctx, cancel := context.WithDeadline(work, deadline.Add(-min(s.Timeout/10, 100*time.Millisecond)))
 		resp := s.Handler.Handle(ctx, frame)
 		cancel()
 		if write(conn, resp, deadline) != nil {
 			return
 		}
+		deadline = time.Now().Add(s.Timeout)
 	}
 }
 
@@ -110,39 +111,54 @@ func (s *Server) Serve(ctx context.Context, ln *Listener) error {
 	active := make(map[*net.UnixConn]bool)
 	var wg sync.WaitGroup
 	var serveErr error
+	// Keep room for rejection replies even when every normal connection is busy.
+	slots := make(chan struct{}, s.MaxConnections+64)
+accept:
 	for {
+		select {
+		case slots <- struct{}{}:
+		case <-stop.Done():
+			break accept
+		}
 		conn, err := ln.AcceptUnix()
 		if err != nil {
+			<-slots
 			if stop.Err() == nil {
 				serveErr = err
 			}
 			break
 		}
+		deadline := time.Now().Add(s.Timeout)
 		uid, gid, err := s.Peers.Credentials(conn)
-		if err != nil || !s.Handler.Policy.AllowsPeer(uid, gid) {
-			write(conn, s.Handler.reject(policyDenied, "POLICY_DENIED"), time.Now().Add(s.Timeout))
-			conn.Close()
-			continue
-		}
+		code, message := 0, ""
 		mu.Lock()
-		if len(active) >= s.MaxConnections {
-			mu.Unlock()
-			write(conn, s.Handler.reject(rateLimited, "RATE_LIMITED"), time.Now().Add(s.Timeout))
-			conn.Close()
-			continue
+		switch {
+		case err != nil || !s.Handler.Policy.AllowsPeer(uid, gid):
+			code, message = policyDenied, "POLICY_DENIED"
+		case len(active) >= s.MaxConnections:
+			code, message = rateLimited, "RATE_LIMITED"
+		default:
+			active[conn] = true
 		}
-		active[conn] = true
-		wg.Add(1)
 		mu.Unlock()
+		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer func() { <-slots }()
+			if code != 0 {
+				defer conn.Close()
+				ctx, cancel := context.WithDeadline(work, deadline.Add(-min(s.Timeout/10, 100*time.Millisecond)))
+				defer cancel()
+				write(conn, s.Handler.reject(ctx, code, message), deadline)
+				return
+			}
 			defer func() {
 				conn.Close()
 				mu.Lock()
 				delete(active, conn)
 				mu.Unlock()
 			}()
-			s.connection(stop, work, conn)
+			s.connection(stop, work, conn, deadline)
 		}()
 	}
 	cancelStop()

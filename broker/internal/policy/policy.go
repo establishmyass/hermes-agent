@@ -14,6 +14,8 @@ import (
 	"syscall"
 )
 
+const ManagedLabel = "managed-by=deified-agent"
+
 var (
 	ErrDenied = errors.New("POLICY_DENIED")
 	unitRE    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(service|timer|socket)$`)
@@ -30,48 +32,43 @@ type Preset struct {
 
 // Config uses the JSON subset of YAML 1.2 to keep the privileged binary dependency-free.
 type Config struct {
-	PeerUIDs []uint32          `json:"allowed_peer_uids"`
-	PeerGIDs []uint32          `json:"allowed_peer_gids"`
-	Members  []string          `json:"tier0_allowed_members"`
-	Units    []string          `json:"tier1_allowed_units"`
-	Label    string            `json:"tier1_container_label"`
-	Presets  map[string]Preset `json:"tier1_preset_scripts"`
-	Proxy    []string          `json:"proxy_reload_command"`
+	Tier1KeyFile string            `json:"tier1_hmac_key_file"`
+	PeerUIDs     []uint32          `json:"allowed_peer_uids"`
+	PeerGIDs     []uint32          `json:"allowed_peer_gids"`
+	Members      []string          `json:"tier0_allowed_members"`
+	Units        []string          `json:"tier1_allowed_units"`
+	Label        string            `json:"tier1_container_label"`
+	Presets      map[string]Preset `json:"tier1_preset_scripts"`
+	Proxy        []string          `json:"proxy_reload_command"`
+	tier1Key     []byte
 }
 
 func Load(path string, insecure bool) (*Config, error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return nil, errors.New("expected an absolute policy path")
 	}
-	if !insecure {
-		if err := CheckHostDir(filepath.Dir(path), 0); err != nil {
-			return nil, err
-		}
-	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	data, err := readHostFile(path, insecure, 1<<20)
 	if err != nil {
 		return nil, err
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	stat := st.Sys().(*syscall.Stat_t)
-	if !st.Mode().IsRegular() || (!insecure && (stat.Uid != 0 || stat.Gid != 0 || st.Mode().Perm()&0137 != 0)) {
-		return nil, errors.New("policy must be a root:root regular file with permissions 0640 or stricter")
-	}
-	const maxSize = 1 << 20
-	data, err := io.ReadAll(io.LimitReader(f, maxSize+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(data) > maxSize {
-		return nil, errors.New("policy too large")
 	}
 	c, err := Parse(data)
-	if err != nil || insecure {
-		return c, err
+	if err != nil {
+		return nil, err
+	}
+	if path := c.Tier1KeyFile; path != "" {
+		if !filepath.IsAbs(path) || filepath.Clean(path) != path || (!insecure && filepath.Dir(path) != "/etc/agent-broker") {
+			return nil, errors.New("expected tier1_hmac_key_file under /etc/agent-broker")
+		}
+		c.tier1Key, err = readHostFile(path, insecure, 32)
+		if err != nil {
+			return nil, err
+		}
+		if len(c.tier1Key) != 32 {
+			return nil, errors.New("Tier 1 requires a 32-byte HMAC key")
+		}
+	}
+	if insecure {
+		return c, nil
 	}
 	paths := []string{}
 	if len(c.Proxy) > 0 {
@@ -99,7 +96,7 @@ func Parse(data []byte) (*Config, error) {
 	if err := checkValue(json.NewDecoder(bytes.NewReader(data)), 0, false); err != nil {
 		return nil, err
 	}
-	c := Config{Label: "managed-by=deified-agent"}
+	c := Config{Label: ManagedLabel}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&c); err != nil {
@@ -110,6 +107,9 @@ func Parse(data []byte) (*Config, error) {
 	}
 	if len(c.PeerUIDs) == 0 || len(c.PeerGIDs) == 0 {
 		return nil, errors.New("both peer allowlists are required")
+	}
+	if strings.HasPrefix(c.Label, "managed-by=") && c.Label != ManagedLabel {
+		return nil, errors.New("cannot override " + ManagedLabel)
 	}
 	if !labelRE.MatchString(c.Label) {
 		return nil, errors.New("expected container label key=value")
@@ -231,7 +231,7 @@ type Params struct {
 	Args      []string
 }
 
-func (c *Config) Authorize(name string, p Params) error {
+func (c *Config) Authorize(name string, p Params, requestID json.RawMessage, token string) error {
 	m, ok := Lookup(name)
 	if !ok || m.Tier >= 2 || !nameRE.MatchString(p.Actor) || !nameRE.MatchString(p.Workspace) ||
 		(p.Role != "owner" && !(m.Tier == 0 && p.Role == "member" && slices.Contains(c.Members, p.Actor))) {
@@ -263,6 +263,9 @@ func (c *Config) Authorize(name string, p Params) error {
 				return ErrDenied
 			}
 		}
+	}
+	if m.Tier == 1 && !c.validOwnerToken(token, requestID, name, p) {
+		return ErrDenied
 	}
 	if name == "audit.tail" && (p.Lines < 1 || p.Lines > 200) {
 		return ErrDenied

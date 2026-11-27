@@ -47,7 +47,7 @@ Replace Hermes's monolithic 590-line image with a lean, hardened, multi-stage **
   - `security_opt: ["no-new-privileges:true"]`
   - `pids_limit: 256`, `mem_limit: 4g` (configurable via env)
   - `tmpfs: ["/tmp:rw,nosuid,nodev,size=512m", "/run/user:rw,nosuid,nodev,size=64m"]`
-  - Mounts ONLY `/data` volume and `/run/agent-broker/broker.sock:/run/agent-broker/broker.sock:rw` (NEVER `/var/run/docker.sock`, NEVER host `/`, NEVER `/etc/agent-broker/`).
+  - Mounts ONLY `/data` volume and `/run/agent-broker:/run/agent-broker:ro` (NEVER `/var/run/docker.sock`, NEVER host `/`, NEVER `/etc/agent-broker/`).
 - **Optional Compose Profiles:**
   - `profile: ["public"]` → `caddy` reverse proxy (TLS, security headers, rate limits, splits `/broker-auth/*` directly to Go Host Broker on host, NEVER proxied through `agent` container!).
   - `profile: ["searxng"]` → hardened rootless `searxng` container on internal Compose network (zero public port).

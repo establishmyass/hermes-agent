@@ -20,6 +20,7 @@ import (
 )
 
 const genesis = "0000000000000000000000000000000000000000000000000000000000000000"
+const MaxTailBytes = 64 << 10
 const maxRecord = 16 << 10
 
 var ErrIntegrity = errors.New("audit chain integrity failure")
@@ -263,11 +264,12 @@ func verifyFile(path string, n int) (Record, []Record, error) {
 func VerifyChain(path string) error { _, _, err := verifyFile(path, 0); return err }
 
 type Tail struct {
-	Entries []Record `json:"entries"`
-	ChainOK bool     `json:"chain_ok"`
+	Entries   []Record `json:"entries"`
+	ChainOK   bool     `json:"chain_ok"`
+	Truncated bool     `json:"truncated"`
 }
 
-func (l *Log) Tail(ctx context.Context, n int) (Tail, error) {
+func (l *Log) Tail(ctx context.Context, n, budget int) (Tail, error) {
 	if n < 1 || n > 200 {
 		return Tail{}, errors.New("invalid tail size")
 	}
@@ -301,5 +303,27 @@ func (l *Log) Tail(ctx context.Context, n int) (Tail, error) {
 	if errors.Is(err, ErrIntegrity) {
 		return Tail{Entries: []Record{}}, nil
 	}
-	return Tail{Entries: rows, ChainOK: err == nil}, err
+	if err != nil {
+		return Tail{}, err
+	}
+	result := Tail{Entries: []Record{}, ChainOK: true}
+	empty, _ := json.Marshal(result)
+	remaining := min(budget, MaxTailBytes) - len(empty)
+	if remaining < 0 {
+		return Tail{}, errors.New("tail budget too small")
+	}
+	for i := len(rows) - 1; i >= 0; i-- {
+		entry, _ := json.Marshal(rows[i])
+		if i < len(rows)-1 {
+			remaining--
+		} // comma between entries
+		remaining -= len(entry)
+		if remaining < 0 {
+			rows = rows[i+1:]
+			result.Truncated = true
+			break
+		}
+	}
+	result.Entries = rows
+	return result, nil
 }

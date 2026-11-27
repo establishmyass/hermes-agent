@@ -57,7 +57,7 @@ func (h *Host) managedID(ctx context.Context, target string) (string, error) {
 	id, raw, ok := strings.Cut(strings.TrimSpace(out.Text), " ")
 	key, value, _ := strings.Cut(h.config.Label, "=")
 	var labels map[string]string
-	if !ok || !fullID.MatchString(id) || json.Unmarshal([]byte(raw), &labels) != nil || labels[key] != value {
+	if !ok || !fullID.MatchString(id) || json.Unmarshal([]byte(raw), &labels) != nil || labels["managed-by"] != "deified-agent" || (h.config.Label != "" && labels[key] != value) {
 		return "", policy.ErrDenied
 	}
 	return id, nil
@@ -112,7 +112,11 @@ type Listing struct {
 }
 
 func (h *Host) list(ctx context.Context) (any, error) {
-	out, err := h.container(ctx, false, "container", "ls", "--all", "--no-trunc", "--filter", "label="+h.config.Label, "--format", "{{.ID}} {{.Names}}")
+	args := []string{"container", "ls", "--all", "--no-trunc", "--filter", "label=" + policy.ManagedLabel}
+	if extra := h.config.Label; extra != "" && extra != policy.ManagedLabel {
+		args = append(args, "--filter", "label="+extra)
+	}
+	out, err := h.container(ctx, false, append(args, "--format", "{{.ID}} {{.Names}}")...)
 	if err != nil {
 		return nil, err
 	}

@@ -109,14 +109,32 @@ func TestSystemdAndPolicyCommandsUseExactArgv(t *testing.T) {
 	}
 }
 
+func TestContainerInspectionRequiresBothLabels(t *testing.T) {
+	for _, tc := range []struct {
+		labels  string
+		allowed bool
+	}{
+		{`{"site":"blue"}`, false}, {`{"managed-by":"deified-agent"}`, false},
+		{`{"managed-by":"deified-agent","site":"blue"}`, true},
+	} {
+		h, _ := New(&policy.Config{Label: "site=blue"}, runnerFunc(func(context.Context, bool, string, ...string) (Output, error) {
+			return Output{Text: strings.Repeat("a", 64) + " " + tc.labels}, nil
+		}), "docker")
+		_, err := h.Prepare(context.Background(), "container.restart", policy.Params{ID: "fixture"})
+		if tc.allowed && err != nil || !tc.allowed && !errors.Is(err, policy.ErrDenied) {
+			t.Errorf("%s: %v", tc.labels, err)
+		}
+	}
+}
+
 func TestContainerListAsksRuntimeForLabel(t *testing.T) {
 	r := runnerFunc(func(_ context.Context, _ bool, _ string, args ...string) (Output, error) {
-		if !slices.Contains(args, "label=managed-by=fixture") || !slices.Contains(args, "--no-trunc") {
+		if !slices.Contains(args, "label=managed-by=deified-agent") || !slices.Contains(args, "label=site=blue") || !slices.Contains(args, "--no-trunc") {
 			t.Fatal(args)
 		}
 		return Output{Text: strings.Repeat("a", 64) + " fixture\npartial", Truncated: true}, nil
 	})
-	h, _ := New(&policy.Config{Label: "managed-by=fixture"}, r, "podman")
+	h, _ := New(&policy.Config{Label: "site=blue"}, r, "podman")
 	res, err := h.list(context.Background())
 	if err != nil {
 		t.Fatal(err)

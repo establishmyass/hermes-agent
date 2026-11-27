@@ -1,6 +1,8 @@
 package policy
 
 import (
+	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -12,6 +14,11 @@ func TestLoadPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(t.TempDir(), "policy.yaml")
+	keyPath := filepath.Join(filepath.Dir(path), "tier1.hmac")
+	if err := os.WriteFile(keyPath, make([]byte, 32), 0600); err != nil {
+		t.Fatal(err)
+	}
+	example = bytes.ReplaceAll(example, []byte("/etc/agent-broker/tier1.hmac"), []byte(keyPath))
 	if err = os.WriteFile(path, example, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +46,7 @@ func TestLoadPolicy(t *testing.T) {
 
 func TestInvalidPolicyFailsAtStartup(t *testing.T) {
 	for _, extra := range []string{
-		`"tier1_allowed_units":["x..y.service"]`, `"tier1_container_label":"unscoped"`,
+		`"tier1_allowed_units":["x..y.service"]`, `"tier1_container_label":"unscoped"`, `"tier1_container_label":"managed-by=other"`,
 		`"tier1_preset_scripts":{"p":{"path":"/opt/p","allowed_args_regex":"[" ,"timeout_sec":1}}`,
 		`"tier1_preset_scripts":{"p":{"path":"/opt/p","allowed_args_regex":"x"}}`,
 		`"tier1_preset_scripts":{"p":{"path":"../p","allowed_args_regex":"x","timeout_sec":2}}`,
@@ -53,6 +60,39 @@ func TestInvalidPolicyFailsAtStartup(t *testing.T) {
 	for _, p := range []string{`{"allowed_peer_uids":[null],"allowed_peer_gids":[1]}`, `{"allowed_peer_uids":[1]}`, `{}{}`} {
 		if _, err := Parse([]byte(p)); err == nil {
 			t.Errorf("accepted %s", p)
+		}
+	}
+}
+
+func TestTier1KeyMustLoadFromRegularFile(t *testing.T) {
+	dir := t.TempDir()
+	config := filepath.Join(dir, "policy.yaml")
+	key := filepath.Join(dir, "key")
+	setKey := func(path string) {
+		data := fmt.Sprintf(`{"allowed_peer_uids":[1],"allowed_peer_gids":[1],"tier1_hmac_key_file":%q}`, path)
+		if err := os.WriteFile(config, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setKey(key)
+	for _, size := range []int{0, 31, 33} {
+		if err := os.WriteFile(key, make([]byte, size), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(config, true); err == nil {
+			t.Fatalf("loaded %d-byte key", size)
+		}
+	}
+	if err := os.WriteFile(key, make([]byte, 32), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(key, key+".link"); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{key + ".link", dir, key + ".missing", "relative"} {
+		setKey(path)
+		if _, err := Load(config, true); err == nil {
+			t.Fatalf("loaded unsafe key path %q", path)
 		}
 	}
 }

@@ -69,7 +69,7 @@ func TestChainDetectsEditsAndSuffixLossAcrossRestart(t *testing.T) {
 	if err := l.Append(Event{Method: "systemd.restart", Decision: "deny"}); err != nil {
 		t.Fatal(err)
 	}
-	tail, err := l.Tail(context.Background(), 2)
+	tail, err := l.Tail(context.Background(), 2, 65536)
 	if err != nil || !tail.ChainOK || len(tail.Entries) != 2 || tail.Entries[0].Seq != 3 || tail.Entries[1].Seq != 4 {
 		t.Fatalf("tail: %+v %v", tail, err)
 	}
@@ -80,7 +80,7 @@ func TestChainDetectsEditsAndSuffixLossAcrossRestart(t *testing.T) {
 	if err = os.WriteFile(path, bytes.Replace(data, []byte("metrics"), []byte("metrIcs"), 1), 0640); err != nil {
 		t.Fatal(err)
 	}
-	tail, err = l.Tail(context.Background(), 2)
+	tail, err = l.Tail(context.Background(), 2, 65536)
 	if err != nil || tail.ChainOK || len(tail.Entries) != 0 {
 		t.Fatalf("tail exposed unverified entries: %+v %v", tail, err)
 	}
@@ -112,7 +112,7 @@ func TestConcurrentWritersAndVerifiedSnapshots(t *testing.T) {
 					t.Error(err)
 					return
 				}
-				tail, err := l.Tail(context.Background(), 3)
+				tail, err := l.Tail(context.Background(), 3, 65536)
 				if err != nil || !tail.ChainOK {
 					t.Errorf("tail integrity: %v", err)
 					return
@@ -121,7 +121,7 @@ func TestConcurrentWritersAndVerifiedSnapshots(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	tail, err := l.Tail(context.Background(), 200)
+	tail, err := l.Tail(context.Background(), 200, 65536)
 	if err != nil || len(tail.Entries) != 32 || !tail.ChainOK {
 		t.Fatalf("entries: %d, %v", len(tail.Entries), err)
 	}

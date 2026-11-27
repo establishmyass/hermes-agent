@@ -2,6 +2,7 @@
   "allowed_peer_uids": [10000],
   "allowed_peer_gids": [10000],
   "tier0_allowed_members": ["usr_example_member"],
+  "tier1_hmac_key_file": "/etc/agent-broker/tier1.hmac",
   "tier1_allowed_units": ["caddy.service"],
   "tier1_container_label": "managed-by=deified-agent",
   "tier1_preset_scripts": {
