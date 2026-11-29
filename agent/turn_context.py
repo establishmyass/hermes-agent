@@ -59,7 +59,7 @@ def _preflight_request_tokens(
         return anchored
     tools = getattr(agent, "tools", None) or None
     try:
-        from agent.codex_responses_adapter import estimate_native_responses_preflight_tokens
+        from agent.transports.responses.conversion import estimate_native_responses_preflight_tokens
 
         native = estimate_native_responses_preflight_tokens(
             agent, messages, system_prompt=system_prompt or "", tools=tools
@@ -793,7 +793,7 @@ def _hydrate_from_history(agent: Any, conversation_history: Optional[list[Any]])
         )
         if callable(note_checkpoint):
             try:
-                from agent.codex_responses_adapter import (
+                from agent.transports.responses.conversion import (
                     has_replayable_native_compaction_checkpoint,
                 )
 

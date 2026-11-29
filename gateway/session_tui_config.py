@@ -246,7 +246,6 @@ def current_tier(connection, ref, policy):
 
 def service_tier_options(connection, ref, policy, *, include_ultrafast=True):
     """The session route's speed choices, resolved under its credential scope."""
-    from agent.codex_service_tiers import ultrafast_offered
     from gateway.run import _profile_runtime_scope
     from hermes_cli.models import resolve_fast_mode_overrides
     with _profile_runtime_scope(Path(connection.authority.profile_id)):
@@ -254,19 +253,14 @@ def service_tier_options(connection, ref, policy, *, include_ultrafast=True):
         config, model = policy.effective(connection.authority, secrets=False) if policy else ({}, None)
         route = config.get('model') or {}
         provider, base_url = route.get('provider'), route.get('base_url')
-        if policy is not None and policy.follows_profile:
-            from gateway.session_policy import route_launch_key
-            access_token = route_launch_key(connection.authority, policy, config) or route.get('api_key')
-        else:
+        if policy is None or not policy.follows_profile:
             model = getattr(agent, 'model', None) or model
             provider = getattr(agent, 'provider', None) or provider
             base_url = getattr(agent, 'base_url', None) or base_url
-            access_token = getattr(agent, 'api_key', None)
         if not model or resolve_fast_mode_overrides(model, provider=provider, base_url=base_url) is None:
             return []
         options = ['normal', 'fast', 'auto', 'cold']
-        if include_ultrafast and ultrafast_offered(model, provider=provider, base_url=base_url,
-                                                   access_token=access_token):
+        if include_ultrafast and resolve_fast_mode_overrides(model, provider=provider, base_url=base_url, tier="ultrafast"):
             options.append('ultrafast')
         return options
 

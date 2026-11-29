@@ -1,6 +1,6 @@
 """OpenAI Responses API (Codex) transport.
 
-Owns format conversion/normalization on top of agent/codex_responses_adapter.py —
+Owns format conversion/normalization on top of agent.transports.responses.conversion —
 NOT client lifecycle, streaming, or the _run_codex_stream() call path.
 """
 
@@ -19,7 +19,7 @@ from agent.reasoning_effort import (
 )
 from agent.transports.base import ProviderTransport
 from agent.transports.types import NormalizedResponse, ToolCall
-from agent.codex_headers import is_official_codex_base_url
+from agent.native_compaction import is_official_codex_base_url
 
 logger = logging.getLogger(__name__)
 
@@ -502,7 +502,7 @@ def _is_post_tool_replay(messages: Optional[list[dict[str, Any]]]) -> bool:
     replayed, so only the *trailing* messages are checked (a whole-history scan
     would make suppression sticky). Call ids resolve like ``_chat_messages_to_responses_input``.
     """
-    from agent.codex_responses_adapter import _canonical_call_id_from_fc, _split_responses_tool_id
+    from agent.transports.responses.conversion import _canonical_call_id_from_fc, _split_responses_tool_id
 
     def _pair_ids(raw: Any, explicit: Any = None) -> set:
         embedded_call_id, item_id = _split_responses_tool_id(raw)
@@ -592,7 +592,7 @@ def _sends_all_turns(model: Any, params: dict[str, Any]) -> bool:
     """``reasoning.context: "all_turns"`` goes only to api.openai.com models in the live-verified family
     table (gpt-5.4/5.5 default to ``current_turn`` and discard replayed earlier-turn blobs without it;
     o-series and gpt-5.1-5.3 400 on it). Never the ChatGPT Codex backend: acceptance there is unverified."""
-    from agent.codex_responses_adapter import openai_reasoning_family
+    from agent.transports.responses.conversion import openai_reasoning_family
 
     return (
         params.get("is_codex_backend") is not True and _is_openai_api_origin(params.get("base_url"))
@@ -671,7 +671,7 @@ class ResponsesApiTransport(ProviderTransport):
         """First ``invalid_encrypted_content`` rung: drop the replayed blobs the failing request could not vouch
         for (not stamped by exactly its endpoint + model), keeping the session's own continuity. Returns the
         count removed from the first list; 0 means only the route's own blobs were sent."""
-        from agent.codex_responses_adapter import strip_unverified_reasoning_items
+        from agent.transports.responses.conversion import strip_unverified_reasoning_items
 
         if self._last_issuer_kind is None or self._last_issuer_model is None:
             return 0
@@ -687,7 +687,7 @@ class ResponsesApiTransport(ProviderTransport):
 
     def _resolve_issuer_kind(self, params: dict[str, Any], endpoint: Any = None) -> str:
         """Classify the current Responses endpoint from transport params (stashed for normalize_response)."""
-        from agent.codex_responses_adapter import _classify_responses_issuer, responses_endpoint_quirks
+        from agent.transports.responses.conversion import _classify_responses_issuer, responses_endpoint_quirks
 
         base_url = params.get("base_url")
         self._last_issuer_kind = _classify_responses_issuer(
@@ -700,7 +700,7 @@ class ResponsesApiTransport(ProviderTransport):
 
     def convert_messages(self, messages: list[dict[str, Any]], **kwargs) -> Any:
         """Convert OpenAI chat messages to Responses API input items."""
-        from agent.codex_responses_adapter import (
+        from agent.transports.responses.conversion import (
             _chat_messages_to_responses_input, _wire_model_identity, responses_endpoint_quirks,
         )
 
@@ -717,7 +717,7 @@ class ResponsesApiTransport(ProviderTransport):
 
     def convert_tools(self, tools: Optional[list[dict[str, Any]]]) -> Any:
         """Convert OpenAI tool schemas to Responses API function definitions."""
-        from agent.codex_responses_adapter import _responses_tools
+        from agent.transports.responses.conversion import _responses_tools
 
         return _responses_tools(tools)
 
@@ -757,7 +757,7 @@ class ResponsesApiTransport(ProviderTransport):
             payload_messages = messages[1:]
         instructions = instructions or DEFAULT_AGENT_IDENTITY
 
-        from agent.codex_responses_adapter import apply_developer_instructions_if_needed, responses_endpoint_quirks
+        from agent.transports.responses.conversion import apply_developer_instructions_if_needed, responses_endpoint_quirks
 
         endpoint = responses_endpoint_quirks(params.get("base_url"))
         is_codex_backend = params.get("is_codex_backend") is True
@@ -912,7 +912,7 @@ class ResponsesApiTransport(ProviderTransport):
 
     def normalize_response(self, response: Any, **kwargs) -> NormalizedResponse:
         """Normalize Codex Responses API response to NormalizedResponse."""
-        from agent.codex_responses_adapter import _normalize_codex_response
+        from agent.transports.responses.conversion import _normalize_codex_response
 
         msg, finish_reason = _normalize_codex_response(
             response, issuer_kind=kwargs.get("issuer_kind") or self._last_issuer_kind,
@@ -978,7 +978,7 @@ class ResponsesApiTransport(ProviderTransport):
         ``drop_replay_item_ids`` mirrors the endpoint quirk (``not responses_endpoint_quirks(url).replay_item_ids``).
         ``sanitize_harmony_tokens`` is for the ChatGPT Codex backend only (rejects literal Harmony tokens).
         """
-        from agent.codex_responses_adapter import _preflight_codex_api_kwargs
+        from agent.transports.responses.conversion import _preflight_codex_api_kwargs
 
         normalized = _preflight_codex_api_kwargs(
             api_kwargs, allow_stream=allow_stream, drop_replay_item_ids=drop_replay_item_ids,

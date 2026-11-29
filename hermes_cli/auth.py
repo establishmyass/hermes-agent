@@ -11,7 +11,6 @@
 
 from __future__ import annotations
 
-from pm import install_hint
 import errno
 import json
 import logging
@@ -1686,15 +1685,6 @@ def resolve_provider(
                 return "nous"
         except Exception as exc:
             logger.debug("free tier check during provider resolution skipped: %s", exc)
-    # AWS Bedrock via the boto3 credential chain (IAM roles, SSO, env vars): implicit host state,
-    # below explicit keys and below the free tier.
-    try:
-        from agent.bedrock_adapter import has_aws_credentials
-        from hermes_cli.anon_auth import on_local_desktop_backend  # a laptop: no EC2 metadata lookup
-        if has_aws_credentials(instance_metadata=not on_local_desktop_backend()):
-            return "bedrock"
-    except ImportError:
-        pass  # boto3 not installed
     from hermes_constants import display_hermes_home
     raise AuthError(
         "Hermes is not connected to any AI provider yet. Run `hermes model` to pick one, type `/login` in chat, "
@@ -2101,15 +2091,6 @@ def get_external_process_provider_status(provider_id: str) -> dict[str, Any]:
         "logged_in": available, "auth_verified": auth_verified, "auth_source": auth_source}
 
 
-def _get_aws_sdk_auth_status(target: str) -> dict[str, Any]:
-    """AWS SDK providers (Bedrock) — check via boto3 credential chain."""
-    try:
-        from agent.bedrock_adapter import has_aws_credentials
-        return {"logged_in": has_aws_credentials(), "provider": target}
-    except ImportError:
-        return {"logged_in": False, "provider": target, "error": "boto3 not installed"}
-
-
 def get_auth_status(provider_id: Optional[str] = None) -> dict[str, Any]:
     """Generic auth status dispatcher: bespoke builders (``OAUTH_PROVIDER_FLOWS`` plus Azure
     Foundry) first, then the registry ``auth_type`` so a whole provider class (e.g. every
@@ -2130,64 +2111,14 @@ def get_auth_status(provider_id: Optional[str] = None) -> dict[str, Any]:
 # Bespoke status builders (name -> looked up in this module at call time) win over the
 # auth_type-keyed fallbacks below.
 _BESPOKE_STATUS_FUNCTIONS: dict[str, str] = {
-    **{pid: flow.status_fn for pid, flow in OAUTH_PROVIDER_FLOWS.items()},
-    "azure-foundry": "_get_azure_foundry_auth_status"}
+    pid: flow.status_fn for pid, flow in OAUTH_PROVIDER_FLOWS.items()
+}
 _STATUS_BY_AUTH_TYPE: dict[str, str] = {
     "external_process": "get_external_process_provider_status",
     "api_key": "get_api_key_provider_status",
-    "aws_sdk": "_get_aws_sdk_auth_status",
     # OAuth-shaped plugin providers (their login lives in the plugin's auth_handler, tokens in the pool).
     "oauth_device_code": "get_plugin_oauth_auth_status",
     "oauth_external": "get_plugin_oauth_auth_status"}
-
-
-def _get_azure_foundry_auth_status() -> dict[str, Any]:
-    """Structural auth status for Azure Foundry.
-
-    ``entra_id``: ``azure-identity`` importable — never invokes the Entra credential chain (keeps
-    CLI startup flat; ``hermes doctor`` runs the live probe). ``api_key`` (default): usable
-    ``AZURE_FOUNDRY_API_KEY``."""
-    info: dict[str, Any] = {"provider": "azure-foundry"}
-    try:
-        from hermes_cli.config import load_config, get_env_value_prefer_dotenv
-        cfg = load_config()
-    except Exception:
-        cfg = {}
-    model_cfg = cfg.get("model") if isinstance(cfg, dict) else None
-    if not isinstance(model_cfg, dict):
-        model_cfg = {}
-    auth_mode = str(model_cfg.get("auth_mode") or "api_key").strip().lower() or "api_key"
-    info["auth_mode"] = auth_mode
-    info["base_url"] = str(model_cfg.get("base_url") or "").strip()
-
-    if auth_mode == "entra_id":
-        try:
-            from agent.azure_identity_adapter import (
-                EntraIdentityConfig, SCOPE_AI_AZURE_DEFAULT, has_azure_identity_installed)
-            installed = has_azure_identity_installed()
-            entra_cfg = model_cfg["entra"] if isinstance(model_cfg.get("entra"), dict) else {}
-            identity_config = EntraIdentityConfig.from_dict(entra_cfg, default_scope=SCOPE_AI_AZURE_DEFAULT)
-            info.update(
-                azure_identity_installed=installed, scope=identity_config.scope, credential_probe="not_run",
-                credential_verified=False, logged_in=bool(installed),
-                hint=(
-                    "azure-identity is installed; live credential validation "
-                    "is skipped here. Run `hermes doctor` to verify token acquisition."
-                ) if installed else (
-                    "azure-identity not installed. From the Hermes environment, run: "
-                    f"{install_hint('azure-identity')}. "
-                    "Then restart Hermes."))
-        except Exception as exc:
-            info["logged_in"] = False
-            info["error"] = f"azure-identity check failed: {exc}"
-        return info
-
-    try:
-        api_key = get_env_value_prefer_dotenv("AZURE_FOUNDRY_API_KEY") or ""
-    except Exception:
-        api_key = os.getenv("AZURE_FOUNDRY_API_KEY", "")
-    info["logged_in"] = has_usable_secret(api_key)
-    return info
 
 
 # Providers whose runtime base URL is not simply env-override-or-registry-default:

@@ -1,10 +1,7 @@
 # Codex input ownership probe
 
-Run in a fresh process from the checkout:
-
-```sh
-PYTHONPATH=. .venv/bin/python evals/codex_echo/probe.py
-```
+The standalone Codex app-server runtime was retired in WP-02. The probe,
+fixture and invocation are available at the fix commit listed below.
 
 The executable fixture is an **offline JSON-RPC peer**, not a live Codex service.
 It exercises production subprocess pipes, protocol handling, event projection,

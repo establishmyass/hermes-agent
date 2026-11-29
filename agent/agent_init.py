@@ -269,8 +269,7 @@ class CompressionSettings(SimpleNamespace):
 
 
 _EXPLICIT_API_MODES = {
-    "chat_completions", "codex_responses", "anthropic_messages", "bedrock_converse",
-    "codex_app_server",
+    "chat_completions", "codex_responses", "anthropic_messages",
 }
 
 
@@ -278,6 +277,11 @@ def _resolve_api_mode(agent, api_mode, provider_name, base_url):
     """Set ``agent.api_mode`` (and provider rewrites) — ordered ladder, first match wins."""
     from hermes_cli.providers import is_actual_route
     from agent.transports import registered_api_modes
+    from hermes_cli.providers import check_builtin_route
+    if api_mode == "four_wire":
+        agent.api_mode = api_mode
+        return
+    check_builtin_route(agent.provider, api_mode)
     host, url = agent._base_url_hostname, agent._base_url_lower
     if is_actual_route(agent.provider, base_url):
         agent.api_mode = "chat_completions"
@@ -285,11 +289,10 @@ def _resolve_api_mode(agent, api_mode, provider_name, base_url):
         # A provider plugin's own dialect (``register_transport(api_mode, cls)``) is as explicit
         # as the in-tree modes; rewriting it to chat_completions silently dropped its transport.
         agent.api_mode = api_mode
-    elif agent.provider in {"openai-codex", "xai", "xai-oauth"}:
+    elif agent.provider in {"xai", "xai-oauth"}:
         agent.api_mode = "codex_responses"
     elif provider_name is None and host == "chatgpt.com" and "/backend-api/codex" in url:
-        agent.api_mode = "codex_responses"
-        agent.provider = "openai-codex"
+        raise ValueError("Configure Codex through a provider plugin.")
     elif provider_name is None and host == "api.x.ai":
         agent.api_mode = "codex_responses"
         agent.provider = "xai"
@@ -302,7 +305,7 @@ def _resolve_api_mode(agent, api_mode, provider_name, base_url):
     elif agent.provider == "bedrock" or (
         host.startswith("bedrock-runtime.") and base_url_host_matches(url, "amazonaws.com")
     ):
-        agent.api_mode = "bedrock_converse"
+        raise ValueError("Configure Bedrock through a provider plugin.")
     elif agent.provider in {"nous", "nous-portal", "nousresearch"}:
         # Portal is dual-wire (anthropic/* → Messages, else chat_completions); covers direct
         # AIAgent construction without a resolved runtime.
@@ -638,19 +641,12 @@ def _print_key_banner(key, label: str, warn_missing: bool = False) -> None:
 
 
 def _init_anthropic_client(agent, api_key, base_url, _provider_timeout):
-    """anthropic_messages: native Anthropic SDK (or AnthropicBedrock for Bedrock+Claude)."""
+    """Build the native Anthropic Messages client."""
     from agent.anthropic_adapter import build_anthropic_client
     from agent.anthropic_credentials import native_anthropic_fallback_token
     agent.client = None
     agent._client_kwargs = {}
     agent._anthropic_base_url = base_url
-    if agent.provider == "bedrock":
-        # AnthropicBedrock SDK for full feature parity (prompt caching, thinking budgets).
-        from agent.bedrock_adapter import bind_bedrock_runtime
-        bind_bedrock_runtime(agent, base_url, "anthropic_messages")
-        if not agent.quiet_mode:
-            print(f"🤖 AI Agent initialized with model: {agent.model} (AWS Bedrock + AnthropicBedrock SDK, {agent._bedrock_region})")
-        return
     # ANTHROPIC_TOKEN fallback only for native Anthropic — other anthropic_messages providers
     # must use their own key or Anthropic credentials leak to third-party endpoints.
     # Falling back would send Anthropic credentials to third-party endpoints (Fixes #1739, #minimax-401).
@@ -689,27 +685,10 @@ def _init_anthropic_client(agent, api_key, base_url, _provider_timeout):
 def _init_moa_client(agent, api_key):
     """provider == "moa": virtual Mixture-of-Agents facade, no real HTTP client."""
     from agent.moa_loop import bind_moa_runtime
-    # build_moa_facade relays "moa.*" events through tool_progress_callback so every surface
-    # shows each reference's answer before the aggregator acts. Display-only; shared with
-    # fallback-restore so a restored facade keeps emitting.
-    # build_moa_facade wires the reference relay that routes reference-model outputs to the agent's
-    # tool_progress_callback so every surface that already consumes it (CLI spinner/scrollback, TUI,
-    # desktop, gateway) can show each reference's answer as a labelled block before the aggregator acts. The
-    # facade emits "moa.reference", "moa.progress", "moa.phase", and "moa.aggregating" events, forwarded
-    # through the same callback the tool lifecycle uses. Best-effort and cache-safe — display-only events,
-    # they never touch the message history. See #53802.
+    # The shared binder relays reference-model progress to tool callbacks during init and fallback restore (#53802).
     bind_moa_runtime(agent, agent.model, api_key)
     if not agent.quiet_mode:
         print(f"🤖 AI Agent initialized with MoA preset: {agent.model}")
-
-
-def _init_bedrock_client(agent, base_url):
-    """bedrock_converse: boto3 directly, no OpenAI client."""
-    from agent.bedrock_adapter import bind_bedrock_runtime
-    bind_bedrock_runtime(agent, base_url, "bedrock_converse")
-    if not agent.quiet_mode:
-        _gr_label = " + Guardrails" if agent._bedrock_guardrail_config else ""
-        print(f"🤖 AI Agent initialized with model: {agent.model} (AWS Bedrock, {agent._bedrock_region}{_gr_label})")
 
 
 def _explicit_client_kwargs(agent, api_key, base_url, _provider_timeout) -> dict[str, Any]:
@@ -901,13 +880,6 @@ def _init_openai_client(agent, api_key, base_url, fallback_model, _provider_time
         agent.api_mode = "chat_completions"
         if hasattr(agent, "_transport_cache"):
             agent._transport_cache.clear()
-    try:
-        from agent.bedrock_adapter import configure_bedrock_openai_client_kwargs
-        configure_bedrock_openai_client_kwargs(client_kwargs, timeout=_provider_timeout)
-    except Exception:
-        if agent.provider == "bedrock" and "bedrock-mantle." in str(client_kwargs.get("base_url", "")):
-            raise
-
     agent._client_kwargs = client_kwargs  # stored for rebuilding after interrupt
     _apply_openai_header_policy(agent, client_kwargs)
     agent.api_key = client_kwargs.get("api_key", "")
@@ -930,13 +902,17 @@ def _build_client(agent, api_key, base_url, fallback_model):
     # responses.stream()). One provider/model timeout up front so every path applies it.
     agent._anthropic_client = None
     agent._is_anthropic_oauth = False
+    if agent.api_mode == "four_wire":
+        # The router owns per-endpoint credentials and HTTP clients.
+        agent.client = None
+        agent._client_kwargs = {}
+        agent.api_key = ""
+        return
     _provider_timeout = get_provider_request_timeout(agent.provider, agent.model)
     if agent.api_mode == "anthropic_messages":
         _init_anthropic_client(agent, api_key, base_url, _provider_timeout)
     elif agent.provider == "moa":
         _init_moa_client(agent, api_key)
-    elif agent.api_mode == "bedrock_converse":
-        _init_bedrock_client(agent, base_url)
     else:
         _init_openai_client(agent, api_key, base_url, fallback_model, _provider_timeout)
 
@@ -962,7 +938,6 @@ _HOST_DEFAULT_HEADERS: list[tuple[str, Callable[[Any, str], dict[str, str]]]] = 
     ("api.routermint.com", _lazy_headers("agent.client_lifecycle", "_routermint_headers")),
     ("api.kimi.com", lambda _k, _b: {"User-Agent": "claude-code/0.1.0"}),
     ("portal.qwen.ai", _lazy_headers("agent.client_lifecycle", "_qwen_portal_headers")),
-    ("chatgpt.com", _lazy_headers("agent.codex_headers", "codex_cloudflare_headers", pass_key=True)),
     ("x.ai", _lazy_headers("tools.xai_http", "hermes_xai_default_headers")),
 ]
 

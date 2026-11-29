@@ -60,7 +60,6 @@ from hermes_cli.runtime_provider import resolve_runtime_provider
 from hermes_cli.moa_config import _normalize_preset
 from agent.transports.chat_completions import ChatCompletionsTransport
 from agent.transports.anthropic import AnthropicTransport
-from agent.transports.bedrock import BedrockTransport
 
 messages = [{"role": "user", "content": "fixture"}]
 client = OpenAI(api_key="fixture", base_url=url + "/v1", max_retries=0)
@@ -99,7 +98,6 @@ kwargs = AnthropicTransport().build_kwargs("claude-sonnet-4-5", messages)
 kwargs.pop("__anthropic__", None)
 Anthropic(api_key="fixture", base_url=url, max_retries=0).messages.create(**kwargs)
 results["native-anthropic"] = captures[-1]
-results["bedrock-converse-built-not-sent"] = BedrockTransport().build_kwargs("amazon.nova-pro-v1:0", messages)
 results["moa-normalized"] = _normalize_preset({"max_tokens": 23, "reference_max_tokens": 29})
 if os.environ.get("FULL_OUTPUT_CAP_SURFACES"):
     from output_caps_surfaces import exercise_surfaces

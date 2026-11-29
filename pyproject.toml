@@ -702,6 +702,7 @@ exclude-newer-package = { certifi = false }
 
 [tool.setuptools.packages.find]
 include = [
+  "core*",
   "agent",
   "agent.*",
   "tools",

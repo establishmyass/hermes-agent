@@ -1844,7 +1844,7 @@ def _fetch_codex_oauth_context_lengths_with_source(access_token: str, base_url: 
         return cached[0], False
     # Without ChatGPT-Account-ID /backend-api/codex/models returns ``{"models":[]}`` (HTTP 200) and
     # the probe silently falls back; residency-enforced workspaces 401 without the residency header.
-    from agent.codex_headers import codex_account_headers
+    from hermes_cli.auth_codex import codex_account_headers
     headers = {"Authorization": f"Bearer {access_token}", **codex_account_headers(access_token)}
     try:
         entries, status = fetch_codex_catalog_entries(
@@ -1859,8 +1859,6 @@ def _fetch_codex_oauth_context_lengths_with_source(access_token: str, base_url: 
         logger.debug("Codex /models probe failed: %s", exc)
         _remember_no_codex_catalog(cache_key)
         return {}, False
-    from agent.codex_service_tiers import remember_catalog
-    remember_catalog(cache_key, entries)
     result: dict[str, int] = {}
     max_result: dict[str, int] = {}
     for item in entries:
@@ -2007,43 +2005,6 @@ def _is_bedrock_context(base_url: str, provider: str = "") -> bool:
         base_url and base_url_hostname(base_url).startswith("bedrock-runtime.")
         and base_url_host_matches(base_url, "amazonaws.com")
     )
-
-
-def _resolve_bedrock_context_length(model: str, base_url: str) -> Optional[int]:
-    """Step 1b: Bedrock static table + one cached live probe (Bedrock exposes no context window via
-    metadata APIs); None when boto3 is absent. Only provider-confirmed windows from a probe
-    or runtime error are reused. The table answers a call, never the cache. Keys use base_url,
-    or synthetic bedrock:// when absent, consistently with provider-error writers."""
-    try:
-        from agent.bedrock_adapter import get_bedrock_context_length, probe_bedrock_context_length, resolve_bedrock_region
-    except ImportError:
-        return None  # boto3 not installed — fall through to generic resolution
-    cache_key_url = base_url or "bedrock://"
-    cached = get_cached_context_length(model, cache_key_url, bedrock_confirmed=True)
-    if cached is not None and cached > 0:
-        return cached
-    # Legacy scalars have no trustworthy source. Ignore them until a successful
-    # probe replaces them; deleting here could erase a concurrent confirmed write
-    # or reset the failure cooldown repeatedly when the cache is read-only.
-    # Region from the base_url host first, then the standard AWS chain. An empty region disables probing (table only).
-    _m = re.search(r"bedrock-runtime\.([a-z0-9-]+)\.", base_url) if base_url else None
-    region = _m.group(1) if _m else ""
-    if not region:
-        with contextlib.suppress(Exception):
-            region = resolve_bedrock_region()
-    from hermes_constants import hermes_home_key
-    memo_key = (hermes_home_key(), cache_key_url.rstrip('/'), model, region)
-    if region and not _bedrock_probe_failed_recently(memo_key):
-        probed = probe_bedrock_context_length(model, region)
-        if probed:
-            # The probe is the only authoritative source, so it is the only thing worth persisting:
-            # a table fallback written here would be served forever (this branch runs before it),
-            # and the probe would never be consulted for the model again.
-            save_provider_context_length(model, cache_key_url, probed, provider="bedrock")
-            _BEDROCK_PROBE_FAILURE_CACHE.pop(memo_key, None)  # success ends the failure window
-            return probed
-        _BEDROCK_PROBE_FAILURE_CACHE[memo_key] = time.monotonic()
-    return get_bedrock_context_length(model, probe=False)  # static table / default: answers this call only
 
 
 def _resolve_custom_endpoint_context_length(model: str, base_url: str, api_key: str, provider: str) -> int:
@@ -2271,9 +2232,6 @@ def get_model_context_length(
         return validated
     # 1b. AWS Bedrock. Must run BEFORE the custom-endpoint step: bedrock-runtime.* is not in
     # _URL_TO_PROVIDER and would fail the /models probe into the default.
-    ctx = _resolve_bedrock_context_length(model, base_url) if is_bedrock_context else None
-    if ctx is not None:
-        return ctx
     if provider == "novita" or (base_url and base_url_host_matches(base_url, "api.novita.ai")):
         ctx = _resolve_endpoint_context_length(model, base_url or "https://api.novita.ai/openai/v1", api_key=api_key)
         if ctx is not None:

@@ -80,7 +80,7 @@ def _lowest_effort(agent: Any) -> Optional[str]:
     if known_reasoning_floor(off, agent.provider, agent.base_url, agent.model, TASK) is not off:
         return REASONING_FLOOR_EFFORT
     if agent.api_mode == "codex_responses":
-        from agent.codex_responses_adapter import classify_responses_route
+        from agent.transports.responses.conversion import classify_responses_route
         from agent.transports.codex import _resolve_reasoning
         route = classify_responses_route(agent)
         # An enabled "none" clamps to "none" where the route has it, else to its weakest level

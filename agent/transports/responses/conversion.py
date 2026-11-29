@@ -1,6 +1,4 @@
-"""Codex Responses API adapter: stateless format conversion and normalization for the
-OpenAI Responses API (OpenAI Codex, xAI and other compatible endpoints; per-endpoint quirks come from the
-provider profile that claims the endpoint, see :func:`responses_endpoint_quirks`)."""
+"""OpenAI Responses message conversion, issuer-bound replay and response normalization."""
 
 from __future__ import annotations
 
@@ -11,7 +9,7 @@ import re
 import unicodedata
 import uuid
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, TypeGuard
+from typing import Any, Callable, Iterator, NamedTuple, Optional, TypeGuard
 
 from agent.message_sanitization import coerce_tool_name, deterministic_call_id
 from agent.prompt_builder import DEFAULT_AGENT_IDENTITY

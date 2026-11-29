@@ -674,27 +674,6 @@ def _validate_live_listing(req: _Request) -> Optional[dict[str, Any]]:
     return _reject(f"Model `{req.requested}` was not found in this provider's model listing.{match.suggestion_text}")
 
 
-def _validate_bedrock(req: _Request) -> Optional[dict[str, Any]]:
-    """Bedrock's runtime URL has no /models; discovery goes through the AWS control plane
-    (ListFoundationModels + ListInferenceProfiles). Any failure falls through (None)."""
-    try:
-        from agent.bedrock_adapter import discover_bedrock_models, resolve_bedrock_runtime_region
-
-        region = resolve_bedrock_runtime_region()
-        discovered_ids = {m["id"] for m in discover_bedrock_models(region)}
-        match = _match_in_catalog(req.requested, list(discovered_ids), suggest_cutoff=0.4)
-        if match.exact:
-            return _accept()
-        # Still accept (custom inference profiles / cross-account access), but warn.
-        return _soft_accept(
-            f"Note: `{req.requested}` was not found in Bedrock model discovery for {region}. "
-            f"It may still work with custom inference profiles or cross-account access."
-            f"{match.suggestion_text}"
-        )
-    except Exception:
-        return None
-
-
 def _validate_external_process(req: _Request) -> Optional[dict[str, Any]]:
     """Process providers have no HTTP listing: the picker's list (``provider_model_ids`` — the
     CLI's live catalog merged with the declared one) plus the profile's short aliases is the whole
@@ -778,7 +757,6 @@ _LADDER: tuple[tuple[Callable[[_Request], bool], Callable[[_Request], Optional[d
     (lambda req: True, _validate_external_process),
     (lambda req: True, _validate_live_listing),
     # API unreachable — accept and persist, but warn so typos don't silently break things.
-    (_for("bedrock"), _validate_bedrock),
     (lambda req: True, _validate_catalog_fallback),
 )
 

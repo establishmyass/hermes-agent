@@ -6,7 +6,6 @@ print and issue strings to append. No printing inside workers — the caller pri
 
 from __future__ import annotations
 
-from pm import install_hint
 import concurrent.futures
 import errno
 import functools
@@ -262,71 +261,6 @@ def _apikey_request(key: str, base_env, default_url) -> tuple:
     return base, url, headers
 
 
-def _probe_bedrock() -> ProbeResult:
-    name = "AWS Bedrock"
-    try:
-        from agent.bedrock_adapter import has_aws_credentials, resolve_aws_auth_env_var, resolve_bedrock_region
-    except ImportError:
-        return _skip(name)
-    if not has_aws_credentials():
-        return _skip(name)
-    auth_var, region, label = resolve_aws_auth_env_var(), resolve_bedrock_region(), name.ljust(20)
-    try:
-        import boto3
-        from botocore.config import Config as _BotoConfig
-        # Trim retries so a transient failure doesn't pad the doctor run by 30+ seconds.
-        client = boto3.client("bedrock", region_name=region, config=_BotoConfig(connect_timeout=5, read_timeout=10, retries={"max_attempts": 1}))
-        n = len(client.list_foundation_models().get("modelSummaries", []))
-        return _row(name, "ok", f"({auth_var}, {region}, {n} models)", label=label)
-    except ImportError:
-        hint = ("From the Hermes environment, run: "
-                f"{install_hint('bedrock')}. "
-                "Then restart Hermes.")
-        return _row(name, "warn", "(boto3 not installed)", [hint], label=label)
-    except Exception as e:
-        err_name = type(e).__name__
-        return _row(name, "warn", f"({err_name}: {e})", [f"AWS Bedrock: {err_name} — check IAM permissions for bedrock:ListFoundationModels"], label=label)
-
-
-def _probe_azure_entra() -> ProbeResult:
-    """Probe Azure Foundry Entra ID auth, parallel to ``_probe_bedrock``.
-
-    Skipped unless the active config has ``model.provider: azure-foundry`` AND ``model.auth_mode: entra_id``
-    — we don't probe the token-service / CLI chain for plain API-key Azure. Bounded by a 10s timeout.
-    """
-    name = "Azure Foundry (Entra ID)"
-    label = name.ljust(28)
-    try:
-        from hermes_cli.config import load_config
-        cfg = load_config()
-        model_cfg = cfg.get("model") if isinstance(cfg, dict) else {}
-        if not isinstance(model_cfg, dict):
-            return _skip(name)
-        if [str(model_cfg.get(k) or "").strip().lower() for k in ("provider", "auth_mode")] != ["azure-foundry", "entra_id"]:
-            return _skip(name)
-    except Exception:
-        return _skip(name)
-    try:
-        from agent.azure_identity_adapter import (
-            EntraIdentityConfig, SCOPE_AI_AZURE_DEFAULT, describe_active_credential, has_azure_identity_installed,
-        )
-    except Exception as exc:
-        return _row(name, "warn", f"(adapter import failed: {exc})", [f"Azure Foundry adapter import failed: {exc}"], label=label)
-    if not has_azure_identity_installed():
-        return _row(name, "warn", "(azure-identity not installed)", ["From the Hermes environment, run: "
-                     f"{install_hint('azure-identity')}. "
-                     "Then restart Hermes."], label=label)
-    entra_cfg = model_cfg.get("entra") or {}
-    scope = (str(entra_cfg.get("scope") or "").strip() if isinstance(entra_cfg, dict) else "") or SCOPE_AI_AZURE_DEFAULT
-    info = describe_active_credential(config=EntraIdentityConfig(scope=scope), timeout_seconds=10.0)
-    if info.get("ok"):
-        tag = ", ".join(info.get("env_sources") or []) or "default credential chain"
-        return _row(name, "ok", f"({tag}, scope={scope})", label=label)
-    err = info.get("error") or "credential chain exhausted"
-    hint = info.get("hint") or "Run `az login`, set AZURE_TENANT_ID/AZURE_CLIENT_ID/AZURE_CLIENT_SECRET, or attach a managed identity to this VM."
-    return _row(name, "warn", f"({err})", [f"Azure Foundry Entra: {err}. {hint}"], label=label)
-
-
 def _load_network_config() -> dict:
     try:
         from hermes_cli.config import load_config_readonly
@@ -417,7 +351,6 @@ def build_probes() -> list:
         ("OpenRouter API", _probe_openrouter), ("Anthropic API", _probe_anthropic),
         # functools.partial binds each row's args so every callable keeps its own provider.
         *((row[0], functools.partial(_probe_apikey_provider, *row)) for row in _APIKEY_PROVIDERS_CACHE),
-        ("AWS Bedrock", _probe_bedrock), ("Azure Foundry (Entra ID)", _probe_azure_entra),
         ("GitHub token", _probe_github_token),
     ]
 

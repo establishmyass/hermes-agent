@@ -92,7 +92,7 @@ def perform_api_call(
 
     def _perform_api_call(next_api_kwargs):
         if agent.api_mode == "codex_responses":
-            from agent.codex_responses_adapter import drops_replay_item_ids
+            from agent.transports.responses.conversion import drops_replay_item_ids
 
             next_api_kwargs = agent._get_transport().preflight_kwargs(
                 next_api_kwargs, allow_stream=False, drop_replay_item_ids=drops_replay_item_ids(agent.base_url),

@@ -28,7 +28,6 @@ if TYPE_CHECKING:
     from typing import TypeGuard
 
 from agent.proxy_bypass import is_loopback_host
-from agent.bedrock_service_tiers import BEDROCK_ULTRAFAST_ROUTES, bedrock_fast_mode_overrides
 from hermes_cli.route_identity import normalize_route_base_url
 from hermes_cli.urllib_security import open_credentialed_url
 from hermes_cli.version_info import hermes_user_agent
@@ -1225,8 +1224,6 @@ def _strip_vendor_prefix(model_id: str) -> str:
 def model_supports_fast_mode(model_id: Optional[str], *, provider: Optional[str] = None, base_url: Optional[str] = None) -> bool:
     """Whether to expose /fast for this model; a Bedrock-only one only on the route its request builder tiers."""
     from agent.model_metadata import is_grok_46_family
-    if model_id in BEDROCK_ULTRAFAST_ROUTES:
-        return normalize_provider(provider) == "bedrock" and bedrock_fast_mode_overrides(model_id, base_url, "ultrafast") is not None
     return (
         _is_anthropic_fast_model(model_id)
         or _is_openai_fast_model(model_id)
@@ -1278,7 +1275,7 @@ def resolve_fast_mode_overrides(
     """Route/model-gated fast overrides for /fast and bounded windows; None if unsupported.
     Ultrafast never silently downgrades to Priority. Bedrock has its own capability matrix."""
     if normalize_provider(provider) == "bedrock":
-        return bedrock_fast_mode_overrides(model_id, base_url, tier)
+        return None
     if not model_supports_fast_mode(model_id):
         return None
     if (provider or base_url) and not _fast_mode_route_supported(model_id, provider, base_url, tier):
@@ -1472,16 +1469,6 @@ def _custom_catalog(normalized: str, force_refresh: bool) -> Optional[list[str]]
     return fetch_api_models(api_key, base_url, api_mode=api_mode) or None
 
 
-def _bedrock_catalog(normalized: str, force_refresh: bool) -> Optional[list[str]]:
-    # Live discovery keyed by the resolved AWS region so EU/AP users see eu.*/ap.* ids.
-    try:
-        from agent.bedrock_adapter import bedrock_model_ids_or_none
-
-        return bedrock_model_ids_or_none()
-    except Exception:
-        return None
-
-
 def _azure_foundry_catalog(normalized: str, force_refresh: bool) -> Optional[list[str]]:
     """Live ``GET <base>/models`` of the configured Azure Foundry resource (#27989).
 
@@ -1525,7 +1512,6 @@ _PROVIDER_CATALOG_FETCHERS: dict[str, Any] = {
     "openai": _openai_catalog,
     "openai-api": _openai_catalog,
     "custom": _custom_catalog,
-    "bedrock": _bedrock_catalog,
     "azure-foundry": _azure_foundry_catalog}
 
 

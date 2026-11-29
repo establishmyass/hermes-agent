@@ -11,7 +11,6 @@ from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from typing import Any, Dict, Generator, Iterator, List, Optional
 
-from agent.lazy_forward import forward as _forward
 
 # Same logger name as the origin module so log records / caplog filters are unchanged.
 logger = logging.getLogger("run_agent")
@@ -37,6 +36,13 @@ def bind_detached_fork_origin(origin: str) -> Iterator[None]:
 
 class TurnFacadeMixin:
     """run_conversation()/chat() (see module docstring)."""
+
+    @classmethod
+    def from_llm_router(cls, router, group: str = "main", **options):
+        """Construct an agent whose model turns use the given core.llm.FailoverRouter."""
+        from agent.transports.four_wire import create_routed_agent
+
+        return create_routed_agent(cls, router, group, **options)
 
     def run_conversation(
         self, user_message: Any, system_message: str | None=None,
@@ -246,5 +252,3 @@ class TurnFacadeMixin:
     def chat(self, message: str, stream_callback: Optional[callable] = None) -> str:
         """Final response string of one turn; ``stream_callback`` receives each text delta."""
         return self.run_conversation(message, stream_callback=stream_callback)["final_response"]
-
-    _run_codex_app_server_turn = _forward("agent.codex_runtime", "run_codex_app_server_turn")

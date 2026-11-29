@@ -776,7 +776,6 @@ def _probe_codex_quota_restored(
     result: Optional[bool] = None
     try:
         # Account/residency headers from the JWT (required for some account shapes).
-        from agent.codex_headers import codex_account_headers
         headers = {
             "Authorization": f"Bearer {token}", "Accept": "application/json",
             "User-Agent": "codex-cli", **codex_account_headers(token)}
@@ -1149,3 +1148,17 @@ def _codex_device_code_login() -> dict[str, Any]:
             "refresh_token": tokens.get("refresh_token", "")},
         "base_url": _codex_base_url(), "last_refresh": _utc_now_z(), "auth_mode": "chatgpt",
         "source": "device-code"}
+
+
+def codex_account_headers(access_token: str) -> dict[str, str]:
+    auth = _decode_jwt_claims(access_token).get("https://api.openai.com/auth")
+    if not isinstance(auth, dict):
+        return {}
+    headers = {}
+    account = auth.get("chatgpt_account_id")
+    if isinstance(account, str) and account:
+        headers["ChatGPT-Account-ID"] = account
+    residency = auth.get("chatgpt_data_residency") or auth.get("chatgpt_compute_residency")
+    if isinstance(residency, str) and residency.strip():
+        headers["x-openai-internal-codex-residency"] = residency.strip()
+    return headers

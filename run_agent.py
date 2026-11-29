@@ -139,7 +139,7 @@ from agent.message_sanitization import (
     uniquify_tool_call_ids as _sanitize_uniquify_tool_call_ids,
 )
 from session_rules.turns import coalesce_tool_call_id as _sanitize_coalesce_tool_call_id
-from agent.codex_responses_adapter import (
+from agent.transports.responses.conversion import (
     _derive_responses_function_call_id as _codex_derive_responses_function_call_id,
     _split_responses_tool_id as _codex_split_responses_tool_id,
     _summarize_user_message_for_log,
@@ -639,7 +639,7 @@ class AIAgent(
         family: connection accepted, no events, no error), else None. Makes the stale timeout actionable."""
         if self.api_mode != "codex_responses":
             return None
-        from agent.codex_responses_adapter import classify_responses_route
+        from agent.transports.responses.conversion import classify_responses_route
 
         if not classify_responses_route(self).is_codex_backend:
             return None
@@ -1288,7 +1288,7 @@ class AIAgent(
     _repair_tool_call = _forward("agent.agent_runtime_helpers", "repair_tool_call")
     _invalidate_system_prompt = _forward("agent.system_prompt", "invalidate_system_prompt")
 
-    # Codex Responses id policy (agent.codex_responses_adapter): deterministic call ids when the API omits one
+    # Codex Responses id policy (agent.transports.responses.conversion): deterministic call ids when the API omits one
     # (random UUIDs would break the provider prompt cache), split stored ids, derive valid ``fc_`` ids.
     _deterministic_call_id = staticmethod(_codex_deterministic_call_id)
     _split_responses_tool_id = staticmethod(_codex_split_responses_tool_id)

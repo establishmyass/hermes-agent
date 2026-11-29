@@ -629,11 +629,8 @@ class BatchRunner:
     def _worker_config(self) -> dict[str, Any]:
         """Picklable agent configuration for worker processes.
 
-        ``self.api_key`` may be a zero-arg callable (Azure Foundry Entra ID bearer provider
-        from ``agent.azure_identity_adapter``), which is not safely picklable across the
-        Pool boundary. Drop it and let each worker rebuild its own provider via
-        ``resolve_runtime_provider()`` from ``model.auth_mode`` in config.yaml
-        (azure-identity caches in-process, so each worker gets its own short-lived cache).
+        Workers resolve rotating credentials locally so that token callbacks never cross
+        the process pool boundary.
         """
         if callable(self.api_key) and not isinstance(self.api_key, str):
             worker_api_key = None

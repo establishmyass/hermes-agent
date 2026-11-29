@@ -246,9 +246,8 @@ def _extract_preserved_thinking_blocks(message: dict[str, Any]) -> list[dict[str
     raw_details = message.get("reasoning_details")
     if not isinstance(raw_details, list):
         return []
-    from agent.bedrock_adapter import reasoning_minted_outside_claude
-
-    if reasoning_minted_outside_claude(message):
+    if any(isinstance(d, dict) and d.get("type") == "bedrock.native_assistant"
+           and "claude" not in str(d.get("model", "")).lower() for d in raw_details):
         return []
     return [
         copy.deepcopy(d)
