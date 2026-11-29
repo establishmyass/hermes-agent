@@ -61,7 +61,10 @@ def _build_minimal_parser() -> argparse.ArgumentParser:
     )
 
     # serve
-    serve_p = subparsers.add_parser("serve", help="Start dashboard server")
+    serve_p = subparsers.add_parser("serve", help="Start hardened Deified Hermes API & PWA server")
+    serve_p.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    serve_p.add_argument("--port", type=int, default=8000, help="Bind port (default: 8000)")
+    serve_p.add_argument("--dev-http", action="store_true", help="Allow non-HTTPS cookies for local development")
     serve_p.set_defaults(func=cmd_serve)
 
     # user
@@ -91,9 +94,14 @@ def configure_runtime_services():
 
 
 def cmd_serve(args):
-    """Startup entry point for the hardened API server (wired in Milestone B)."""
-    configure_runtime_services()
-    cmd_stub(args)
+    """Startup entry point for the hardened FastAPI server."""
+    import uvicorn
+    from core.server import ServerConfig, create_app
+
+    vps_client = configure_runtime_services()
+    config = ServerConfig.from_env(dev_http=bool(getattr(args, "dev_http", False)))
+    app = create_app(config, vps_client=vps_client)
+    uvicorn.run(app, host=args.host, port=args.port)
 
 
 def cmd_stub(args):

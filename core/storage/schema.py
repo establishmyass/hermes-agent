@@ -11,19 +11,20 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
-def setup_connection(db_path: str | Path) -> sqlite3.Connection:
+def setup_connection(db_path: str | Path, *, check_same_thread: bool = True) -> sqlite3.Connection:
     """
     Open or create a SQLite database with WAL mode and foreign keys enabled.
 
     Args:
         db_path: Path to the database file.
+        check_same_thread: Pass False when callers serialize access with a lock across server threads.
 
     Returns:
         sqlite3.Connection configured with WAL, foreign keys, and auto-vacuum.
     """
     if sqlite3.sqlite_version_info < (3, 42, 0):
         raise sqlite3.NotSupportedError("WP-07 requires SQLite 3.42 or later for FTS5 secure deletion")
-    conn = sqlite3.connect(str(db_path), timeout=30.0)
+    conn = sqlite3.connect(str(db_path), timeout=30.0, check_same_thread=check_same_thread)
     conn.row_factory = sqlite3.Row
 
     # Enable essential PRAGMAs
@@ -353,9 +354,9 @@ def _upgrade_legacy_tables(conn: sqlite3.Connection) -> None:
         conn.execute(f"ALTER TABLE {table}_v2 RENAME TO {table}")
 
 
-def initialize_database(db_path: str | Path) -> sqlite3.Connection:
+def initialize_database(db_path: str | Path, *, check_same_thread: bool = True) -> sqlite3.Connection:
     """Create or atomically upgrade a WP-07 database. FTS5 secure deletion needs SQLite 3.42+."""
-    conn = setup_connection(db_path)
+    conn = setup_connection(db_path, check_same_thread=check_same_thread)
     try:
         # SQLite requires foreign_keys to be disabled outside the rebuild transaction.
         conn.execute("PRAGMA foreign_keys=OFF")
