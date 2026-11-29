@@ -287,14 +287,19 @@ def import_memory_provider_module(name: Optional[str] = None) -> bool:
 
 
 def _load_package(provider_dir: Path, name: str):
-    """Import the provider package at *provider_dir* under the module name the loader owns
-    (``plugins.memory.<name>`` bundled, synthetic user namespace otherwise); None when refused,
-    the package's own exception when it fails to import."""
+    """Import a bundled provider package in-process; refuse external user code."""
+    if not _is_bundled(provider_dir):
+        logger.warning(
+            "Refusing in-process import of external memory plugin %r (%s); load via core.kernel.loader.PluginLoader (tier: isolated)",
+            name,
+            provider_dir,
+        )
+        return None
     return _loader.load_plugin_module(
         _module_name(provider_dir, name), provider_dir,
         parents=(__package__.rpartition(".")[0], __package__),
         logger=logger,
-        synthetic_namespace=None if _is_bundled(provider_dir) else _USER_NAMESPACE,
+        synthetic_namespace=None,
     )
 
 
@@ -634,9 +639,11 @@ def discover_plugin_cli_commands() -> list[dict]:
 
     module_name = _module_name(plugin_dir, active_provider) + ".cli"
     if not _is_bundled(plugin_dir):
-        from hermes_cli.plugin_isolation import in_process_import_refusal
-        if in_process_import_refusal(f"memory provider {active_provider!r} CLI commands"):
-            return []
+        logger.warning(
+            "Refusing in-process CLI import of external memory plugin %r; load via core.kernel.loader.PluginLoader (tier: isolated)",
+            active_provider,
+        )
+        return []
     try:
         cli_mod = sys.modules.get(module_name)
         if cli_mod is None:

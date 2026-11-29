@@ -5,6 +5,7 @@ import base64
 import ctypes
 import errno
 import importlib
+import importlib.util
 import inspect
 import itertools
 import os
@@ -13,6 +14,7 @@ import resource
 import socket
 import sys
 import threading
+import types
 
 from core.kernel.host_wire import Channel
 from core.kernel.legacy_adapter import adapt
@@ -132,6 +134,27 @@ def main():
     def finish(result):
         return loop.run_until_complete(result) if inspect.isawaitable(result) else result
 
+    token = sys.argv[2] if len(sys.argv) >= 4 else sys.argv[1]
+    plugin_root = Path(sys.argv[3]).resolve() if len(sys.argv) >= 4 else Path("/plugin")
+
+    def _load_plugin_package(root: Path):
+        init_file = root / "__init__.py"
+        if init_file.is_file():
+            spec = importlib.util.spec_from_file_location(
+                "plugin", init_file, submodule_search_locations=[str(root)]
+            )
+            if spec is None or spec.loader is None:
+                raise ImportError("unable to create plugin package spec")
+            pkg = importlib.util.module_from_spec(spec)
+            sys.modules["plugin"] = pkg
+            spec.loader.exec_module(pkg)
+            return pkg
+        pkg = types.ModuleType("plugin")
+        pkg.__path__ = [str(root)]
+        pkg.__package__ = "plugin"
+        sys.modules["plugin"] = pkg
+        return pkg
+
     def dispatch(method, params):
         nonlocal ctx, running
         if method == "load" and ctx is None:
@@ -140,15 +163,15 @@ def main():
             ctx = ChildContext(channel, PluginManifest(**data))
             os.environ.update(params["secrets"])
             module, _, entry = ctx.manifest.entry.partition(":")
-            root = Path("/plugin")
+            root = plugin_root
             relative = Path(*module.split("."))
             candidates = (root / relative / "__init__.py", (root / relative).with_suffix(".py"))
             entry_file = next((f for f in candidates if f.is_file()), None)
             if entry_file is None or not entry_file.resolve().is_relative_to(root):
                 raise PermissionError("entry must be a Python module inside the plugin checkout")
             # Resolve the package before adding its directory for legacy absolute sibling imports.
-            package = importlib.import_module("plugin")
-            sys.path.append("/plugin")
+            package = _load_plugin_package(root)
+            sys.path.append(str(root))
             mod = package if module == "__init__" else importlib.import_module("plugin." + module)
             apply = getattr(mod, entry)
             finish((adapt(apply) if params["legacy"] else apply)(ctx))
@@ -165,9 +188,7 @@ def main():
         else:
             raise ValueError("unknown plugin host request")
 
-    # /plugin is a package rooted at the read-only checkout (also supports namespace packages).
-    sys.path.append("/")
-    channel = Channel(stream, sys.argv[1], dispatch)
+    channel = Channel(stream, token, dispatch)
     try:
         while running:
             channel.serve(channel.receive(None), None)

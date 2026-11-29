@@ -61,7 +61,31 @@ class _Provider:
         return lambda *args, **kw: self._invoke(args, kw, name)
 
 
-def _launch(directory_fd, token, network, child):
+_VALID_SANDBOX_MODES = frozenset({"bwrap", "container_subprocess"})
+
+
+def _launch(directory_fd, token, network, child, *, sandbox_mode="bwrap"):
+    if sandbox_mode not in _VALID_SANDBOX_MODES:
+        raise ValueError(f"unsupported sandbox_mode: {sandbox_mode!r}")
+    if network not in ((), ("none",), ("*",)):
+        raise PermissionError("domain-scoped egress needs a filtering network service")
+    env = {"PATH": os.defpath, "PYTHONUNBUFFERED": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+    if sandbox_mode == "container_subprocess":
+        # Explicit opt-in for nested rootless containers (cap_drop=ALL + no-new-privileges)
+        # where outer Docker/Podman seccomp blocks unshare(CLONE_NEWUSER). Never auto-selected.
+        plugin_root = Path(os.readlink(f"/proc/self/fd/{directory_fd}")).resolve(strict=True)
+        if not os.path.samestat(os.fstat(directory_fd), os.stat(plugin_root)):
+            raise PermissionError("plugin directory changed before launch")
+        repo_root = str(Path(__file__).resolve().parents[2])
+        args = [
+            sys.executable, "-I", "-B", "-u", "-c",
+            "import sys;sys.path.insert(0,sys.argv[1]);from core.kernel.host_child import main;main()",
+            repo_root, token, str(plugin_root),
+        ]
+        return subprocess.Popen(
+            args, stdin=child, stdout=child, stderr=subprocess.DEVNULL,
+            env=env, cwd=str(plugin_root), close_fds=True, start_new_session=True,
+        )
     launcher = locate_command("bwrap", LookupContext(path=os.defpath)).command
     if not launcher:
         raise PluginHostUnavailable("Linux Bubblewrap is required for isolated plugins")
@@ -72,8 +96,6 @@ def _launch(directory_fd, token, network, child):
         for path in ("/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/ssl/certs"):
             if Path(path).exists():
                 args.extend(("--ro-bind", path, path))
-    elif network not in ((), ("none",)):
-        raise PermissionError("domain-scoped egress needs a filtering network service")
     # Bind the runtime and SDK only. The repository, home, database, host /proc and
     # broker socket are outside this mount namespace, even for Python native extensions.
     executable = Path(sys.executable).resolve()
@@ -82,15 +104,19 @@ def _launch(directory_fd, token, network, child):
             args.extend(("--ro-bind", path, path))
     kernel = Path(__file__).parent
     stdlib = Path(sysconfig.get_path("stdlib"))
-    args.extend(("--ro-bind", str(executable), "/runtime/bin/python",
-                 "--ro-bind", str(stdlib), f"/runtime/lib/{stdlib.name}",
-                 "--ro-bind", str(kernel), "/sdk/core/kernel",
+    py_lib = executable.parent.parent / "lib"
+    args.extend(("--ro-bind", str(executable), "/runtime/bin/python"))
+    if py_lib.is_dir() and stdlib.is_relative_to(py_lib):
+        args.extend(("--ro-bind", str(py_lib), "/runtime/lib"))
+    else:
+        args.extend(("--ro-bind", str(stdlib), f"/runtime/lib/{stdlib.name}"))
+    args.extend(("--ro-bind", str(kernel), "/sdk/core/kernel",
                  "--ro-bind", str(Path(yaml.__file__).parent), "/sdk/yaml",
                  "--ro-bind-fd", str(directory_fd), "/plugin", "--proc", "/proc", "--dev", "/dev",
                  "--size", str(16 << 20), "--tmpfs", "/tmp", "--chdir", "/plugin",
                  "--remount-ro", "/", "--", "/runtime/bin/python", "-I", "-B", "-u", "-c",
-                 "import sys;sys.path.insert(0,'/sdk');from core.kernel.host_child import main;main()", token))
-    env = {"PATH": os.defpath, "PYTHONUNBUFFERED": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+                 "import sys;sys.path.insert(0,'/sdk');from core.kernel.host_child import main;main()",
+                 "/sdk", token, "/plugin"))
     return subprocess.Popen(args, stdin=child, stdout=child, stderr=subprocess.DEVNULL,
                             env=env, cwd="/", pass_fds=(directory_fd,), start_new_session=True)
 
@@ -116,7 +142,8 @@ class _Generation:
             try:
                 with self.child:
                     proc = _launch(self.host.directory_fd, self.token,
-                                   self.host.manifest.permissions.network_egress, self.child)
+                                   self.host.manifest.permissions.network_egress, self.child,
+                                   sandbox_mode=self.host.sandbox_mode)
                 started.set_result(proc)
             except Exception as exc:
                 started.set_exception(exc)
@@ -245,9 +272,11 @@ class PluginHost:
     """One approved directory per sandbox. Only the loader owns the directory descriptor."""
 
     def __init__(self, kernel, manifest, directory_fd, *, legacy, secret_values, owner_granted_tier1,
-                 workspace, broker_call, audit, timeout, deaths, registration_lock):
+                 workspace, broker_call, audit, timeout, deaths, registration_lock, sandbox_mode="bwrap"):
         if manifest.tier != "isolated":
             raise PermissionError("external plugins require tier: isolated")
+        if sandbox_mode not in _VALID_SANDBOX_MODES:
+            raise ValueError(f"unsupported sandbox_mode: {sandbox_mode!r}")
         self.kernel, self.manifest, self.directory_fd = kernel, manifest, directory_fd
         self.legacy, self.secrets = legacy, secret_values
         self.owner_granted_tier1 = owner_granted_tier1
@@ -255,6 +284,7 @@ class PluginHost:
         self.timeout = timeout
         self.deaths: deque = deaths
         self.registration_lock = registration_lock
+        self.sandbox_mode = sandbox_mode
         self.lock = threading.RLock()
         self.current = None
         self.closed = False

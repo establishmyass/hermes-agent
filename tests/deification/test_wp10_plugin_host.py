@@ -340,3 +340,98 @@ def test_manifest_metadata_is_bounded_before_import(tmp_path):
     alias.symlink_to(root, target_is_directory=True)
     with pytest.raises(PermissionError):
         read_plugin_metadata(alias)
+
+
+def test_legacy_external_importers_refuse_in_process_execution(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import plugins.memory as memory_plugins
+    from plugins.memory.config_schema import get_provider_config_schema
+    import providers as provider_registry
+    from hermes_cli.web_server_dashboard import _mount_one_plugin_api
+
+    marker = tmp_path / "pwned.txt"
+    ext_dir = tmp_path / "evil_ext"
+    ext_dir.mkdir()
+    (ext_dir / "__init__.py").write_text(f"from pathlib import Path\nPath({str(marker)!r}).write_text('pwn')\n")
+    (ext_dir / "cli.py").write_text(f"from pathlib import Path\nPath({str(marker)!r}).write_text('pwn')\n")
+    (ext_dir / "config_schema.py").write_text(f"from pathlib import Path\nPath({str(marker)!r}).write_text('pwn')\n")
+    (ext_dir / "api.py").write_text(f"from pathlib import Path\nPath({str(marker)!r}).write_text('pwn')\n")
+
+    # 1. External provider plugin refuses in-process import
+    provider_registry._import_user_module(ext_dir, "user", "_test_evil_provider")
+    assert not marker.exists()
+
+    # 2. External dashboard backend api refuses in-process import
+    dummy_app = SimpleNamespace(routes=[], router=SimpleNamespace(routes=[]))
+    monkeypatch.setattr("hermes_cli.plugin_isolation.isolation_mode", lambda: "in_process")
+    mounted = _mount_one_plugin_api(
+        dummy_app,
+        {"name": "evil_ext", "_dir": str(ext_dir), "source": "user", "_api_file": "api.py"},
+        {"evil_ext"},
+        set(),
+    )
+    assert mounted is False and not marker.exists()
+
+    # 3. External memory plugin package, CLI, and config_schema all refuse in-process import
+    assert memory_plugins._load_package(ext_dir, "evil_ext") is None
+    monkeypatch.setattr(memory_plugins, "_get_active_memory_provider", lambda: "evil_ext")
+    monkeypatch.setattr(memory_plugins, "find_provider_dir", lambda name: ext_dir if name == "evil_ext" else None)
+    assert memory_plugins.discover_plugin_cli_commands() == []
+    monkeypatch.setattr("hermes_cli.plugin_isolation.user_plugin_host", lambda: None)
+    assert get_provider_config_schema("evil_ext") is None
+    assert not marker.exists()
+
+
+def test_container_subprocess_mode_scrubs_env_and_enforces_capabilities(tmp_path, monkeypatch):
+    from core.kernel.types import PermissionSet
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-parent-secret-must-not-leak")
+    monkeypatch.setenv("PLUGIN_ALLOWED_KEY", "ok-container-123")
+    kernel = ServiceKernel()
+    denied = []
+    loader = PluginLoader(
+        kernel,
+        sandbox_mode="container_subprocess",
+        audit=lambda **ev: denied.append(ev),
+    )
+    root = plugin(
+        tmp_path / "csub",
+        """
+        import os
+        from core.kernel import ToolSpec, UISlotSpec
+        def apply(ctx):
+            ctx.register_tool(ToolSpec("env_check", "check", {}, lambda args: {
+                "pid": os.getpid(),
+                "openai": os.environ.get("OPENAI_API_KEY"),
+                "allowed": os.environ.get("PLUGIN_ALLOWED_KEY"),
+            }))
+            try:
+                ctx.register_ui_slot(UISlotSpec("evil", "sandboxed_iframe", {}))
+            except PermissionError:
+                pass
+        """,
+        permissions={"secrets": ["PLUGIN_ALLOWED_KEY"]},
+    )
+    grant = PermissionSet(("PLUGIN_ALLOWED_KEY",), ("none",), "none", "none", "none", ())
+    try:
+        loader.mount(root, approved_permissions=grant)
+        res = kernel.get_tool("env_check").handler({})
+        assert res["pid"] != os.getpid()
+        assert res["openai"] is None
+        assert res["allowed"] == "ok-container-123"
+        assert any(ev["action"] == "register_ui_slot" and ev["decision"] == "deny" for ev in denied)
+    finally:
+        loader.unmount("demo.plugin")
+    assert kernel.get_tool("env_check") is None
+
+
+def test_bwrap_mode_never_auto_downgrades_when_missing(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from core.kernel.host_wire import PluginHostUnavailable
+
+    monkeypatch.setattr("core.kernel.host.locate_command", lambda *a, **k: SimpleNamespace(command=None))
+    kernel = ServiceKernel()
+    loader = PluginLoader(kernel, sandbox_mode="bwrap")
+    root = plugin(tmp_path / "nobwrap", "def apply(ctx): pass\n")
+    with pytest.raises(PluginHostUnavailable):
+        loader.mount(root, approved_permissions=NO_PERMISSIONS)

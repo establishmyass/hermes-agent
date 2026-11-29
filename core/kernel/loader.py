@@ -168,14 +168,18 @@ class PluginLoader:
     mount_repo discovers a collection of immediate plugin directories without importing them.
     """
 
-    def __init__(self, kernel, *, workspace=None, broker_call=None, audit=None, timeout=10.0):
+    def __init__(self, kernel, *, workspace=None, broker_call=None, audit=None, timeout=10.0,
+                 sandbox_mode="bwrap"):
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("expected positive finite RPC timeout")
+        if sandbox_mode not in ("bwrap", "container_subprocess"):
+            raise ValueError(f"unsupported sandbox_mode: {sandbox_mode!r}")
         self.kernel = kernel
         self.workspace = workspace
         self.broker_call = broker_call
         self.audit = audit
         self.timeout = timeout
+        self.sandbox_mode = sandbox_mode
         self._deaths = defaultdict(deque)
         self._hosts = {}
         self._lock = threading.RLock()
@@ -192,7 +196,8 @@ class PluginLoader:
             return PluginHost(self.kernel, manifest, fd, legacy=legacy, secret_values=values,
                               owner_granted_tier1=owner_granted_tier1, workspace=self.workspace,
                               broker_call=self.broker_call, audit=self.audit, timeout=self.timeout,
-                              deaths=self._deaths[manifest.id], registration_lock=self._registration_lock)
+                              deaths=self._deaths[manifest.id], registration_lock=self._registration_lock,
+                              sandbox_mode=self.sandbox_mode)
         except BaseException:
             os.close(fd)
             raise

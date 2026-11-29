@@ -1393,24 +1393,9 @@ def _mount_one_plugin_api(app, plugin: dict[str, Any], enabled_set: set, disable
     if not api_path.exists():
         _log.warning("Plugin %s declares api=%s but file not found", plugin["name"], api_file_name)
         return False
-    try:
-        from hermes_cli.plugin_isolation import import_user_code
-        # Registered in sys.modules while the body runs so pydantic/FastAPI can resolve
-        # string annotations (``from __future__ import annotations``) by module name.
-        mod = import_user_code(api_path, f"hermes_dashboard_plugin_{plugin['name']}")
-        if mod is None:
-            return False
-        router = getattr(mod, "router", None)
-        if router is None:
-            _log.warning("Plugin %s api file has no 'router' attribute", plugin["name"])
-            return False
-        app.include_router(
-            router,
-            prefix=f"/api/plugins/{plugin['name']}",
-            dependencies=[Depends(_plugin_route_secret_scope)],
-        )
-        _log.info("Mounted plugin API routes: /api/plugins/%s/", plugin["name"])
-        return True
-    except Exception as exc:  # health: allow BLE001 -- executes third-party plugin code; any failure must skip that plugin, not crash the server
-        _log.warning("Failed to load plugin %s API routes: %s", plugin["name"], exc, exc_info=True)
-        return False
+    _log.warning(
+        "Plugin %s: refusing in-process import of external dashboard api=%s; register plugin routes via core.kernel.loader.PluginLoader (tier: isolated)",
+        plugin["name"],
+        api_file_name,
+    )
+    return False

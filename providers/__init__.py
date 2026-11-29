@@ -686,12 +686,13 @@ def _import_user_plugin_dir(plugin_dir: Path, source: str, module_name: str) -> 
 
 
 def _import_user_module(plugin_dir: Path, source: str, module_name: str, code_dir: Path | None = None) -> None:
-    """*code_dir*: where in-process code is imported from (a frozen copy of *plugin_dir*), default the dir."""
-    from hermes_cli.plugin_isolation import ISOLATION_HOST, isolation_mode
-    if isolation_mode() == ISOLATION_HOST:  # the plugin's code runs in the plugin host
-        _import_hosted_plugin_dir(plugin_dir, source, module_name, code_dir=code_dir)
-    else:
-        _exec_plugin_module(code_dir or plugin_dir, source, module_name)
+    """External user provider plugins never execute in-process; load them via core.kernel.loader (tier: isolated)."""
+    logger.warning(
+        "Refusing in-process import of external provider plugin %s (%s); use core.kernel.loader.PluginLoader (tier: isolated)",
+        plugin_dir.name,
+        source,
+    )
+    return None
 
 
 def _import_hosted_plugin_dir(plugin_dir: Path, source: str, module_name: str, *,
