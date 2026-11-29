@@ -33,9 +33,9 @@ Consolidate and finish all backend foundation branches onto `deify/main`, remove
 
 ### Milestone B — First Runnable End-to-End Product ("Living Vertical Slice")
 Deliver a runnable, login-protected, browser-accessible agent with team collaboration and essential control-plane views:
-- [ ] **`core/server/` (WP-08):** Hardened FastAPI server — WebAuthn Passkey + TOTP auth, HttpOnly `SameSite=Strict` cookies, strict CSRF `Origin` checks, default-deny RBAC, single-use 30s WebSocket tickets, live team chat rooms (`@agent` mode, presence, turn locks), workspace file browse/upload/signed-download/export/wipe, `/api/providers/*` CC-Switch CRUD, `/api/vps/*` broker bridge, `/api/audio/*` server-side ASR/TTS relay, `/api/usage` & `/api/audit`.
-- [ ] **`frontend/` MVP + Core Control Plane (WP-13 + core WP-14):** React + TypeScript + Vite + Tailwind PWA — auth screens, workspace switcher, streaming team room chat + voice push-to-talk, CC-Switch LLM provider/failover manager, workspace file browser, VPS status + dedicated-origin Tier 2 approval handoff card, usage & audit viewer.
-- [ ] **Local E2E Verification:** Real FastAPI + Vite build + Go broker integration test suite.
+- [x] **`core/server/` (WP-08):** Hardened FastAPI server — WebAuthn Passkey + TOTP auth, HttpOnly `SameSite=Strict` cookies, strict CSRF `Origin` checks, default-deny RBAC, single-use 30s WebSocket tickets, live team chat rooms (`@agent` mode, presence, turn locks), workspace file browse/upload/signed-download/export/wipe, `/api/providers/*` CC-Switch CRUD, `/api/vps/*` broker bridge, `/api/audio/*` server-side ASR/TTS relay, `/api/usage` & `/api/audit`.
+- [x] **`frontend/` MVP + Core Control Plane (WP-13 + core WP-14):** React + TypeScript + Vite + Tailwind PWA — auth screens, workspace switcher, streaming team room chat + voice push-to-talk, CC-Switch LLM provider/failover manager, workspace file browser, VPS status + dedicated-origin Tier 2 approval handoff card, usage & audit viewer.
+- [x] **Local E2E Verification:** Real FastAPI + Vite build + Go broker integration test suite.
 
 ### Milestone C — Extensibility Cornerstone ("Plugin Ecosystem & Creator Mode")
 Prove safe extensibility at the edges without bloating core:

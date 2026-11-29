@@ -339,3 +339,6 @@ infografico/
 /pm/.lock.json.lock
 
 apps/desktop/.dist-build*
+
+# Deification frontend build output
+frontend/dist/

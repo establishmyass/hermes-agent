@@ -556,3 +556,29 @@ def test_audio_relay_limits_magic_bytes_and_secret_scrubbing(env):
     assert bad_sp.status_code == 502
     assert fake_secret not in bad_sp.text
     assert fake_secret not in str(bad_sp.headers)
+
+
+def test_spa_bundle_served_with_security_headers(tmp_path: Path):
+    dist_dir = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+    if not (dist_dir / "index.html").is_file():
+        pytest.skip("frontend/dist not built")
+    config = ServerConfig(
+        data_root=tmp_path / "data",
+        allowed_origins=(PWA_ORIGIN,),
+        broker_approval_origin=APPROVAL_ORIGIN,
+        rp_id="agent.example.invalid",
+        static_dir=dist_dir,
+    )
+    app = create_app(config)
+    with TestClient(app, base_url=PWA_ORIGIN) as client:
+        root = client.get("/")
+        assert root.status_code == 200
+        assert "Deified Hermes" in root.text
+        assert "frame-ancestors 'none'" in root.headers["content-security-policy"]
+        assert root.headers["x-content-type-options"] == "nosniff"
+        manifest = client.get("/manifest.webmanifest")
+        assert manifest.status_code == 200
+        assert manifest.json()["short_name"] == "Hermes"
+        missing_api = client.get("/api/nonexistent")
+        assert missing_api.status_code == 404
+        assert missing_api.json()["detail"] == "Not found"
