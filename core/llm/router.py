@@ -111,6 +111,22 @@ def _frames(response: httpx.Response) -> Iterator[Json]:
         raise EOFError("Incomplete SSE frame")
 
 
+_WIRE_LOGGER_PREFIXES = ("httpx", "httpcore", "hpack", "h2")
+
+
+def _suppress_wire_loggers() -> None:
+    """Keep HTTP/1.1 & HTTP/2 wire/HPACK loggers at >= WARNING so headers/keys never log."""
+    for name in _WIRE_LOGGER_PREFIXES:
+        parent = logging.getLogger(name)
+        if parent.getEffectiveLevel() < logging.WARNING:
+            parent.setLevel(logging.WARNING)
+        for child_name in list(logging.root.manager.loggerDict):
+            if child_name.startswith(name + "."):
+                child = logging.getLogger(child_name)
+                if child.getEffectiveLevel() < logging.WARNING:
+                    child.setLevel(logging.WARNING)
+
+
 class FailoverRouter:
     """The caller owns a shared HTTP client. A request factory runs once per attempted
     destination so cache policy can follow the actual wire through failover.
@@ -123,15 +139,7 @@ class FailoverRouter:
         *,
         clock: Callable[[], float] = monotonic,
     ):
-        # HTTPX logs the reason phrase; HTTPcore trace loggers include response headers.
-        for name in ("httpx", "httpcore"):
-            parent = logging.getLogger(name)
-            parent.setLevel(max(parent.getEffectiveLevel(), logging.WARNING))
-            for child_name in list(logging.root.manager.loggerDict):
-                if child_name.startswith(name + "."):
-                    child = logging.getLogger(child_name)
-                    if child.getEffectiveLevel() < logging.WARNING:
-                        child.setLevel(logging.WARNING)
+        _suppress_wire_loggers()
         self.store = store
         self._client = client
         self._clock = clock
@@ -167,6 +175,8 @@ class FailoverRouter:
         session = (
             nullcontext(self._client) if self._client is not None else httpx.Client()
         )
+        # Re-clamp wire/HPACK loggers before every outbound credential-bearing request.
+        _suppress_wire_loggers()
         # A shared pool's default credentials, cookies and query params belong to no target.
         outbound = httpx.Request(
             "POST",

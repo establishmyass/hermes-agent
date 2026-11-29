@@ -1036,3 +1036,95 @@ class FourWireTests(TestCase):
         self.assertNotIn("Cookie", seen[1].headers)
         self.assertNotIn("x-api-key", seen[1].headers)
         self.assertEqual(seen[1].url.query, b"")
+
+    def test_hpack_and_h2_debug_loggers_reclamped_before_request(self):
+        self.configure(endpoint("anthropic"))
+        router = self.router(lambda req: httpx.Response(200, json=BODIES["anthropic"]))
+        for name in ("hpack", "hpack.hpack", "h2", "h2.connection", "httpcore"):
+            logging.getLogger(name).setLevel(logging.DEBUG)
+        self.assertEqual(router.complete("main", REQUEST).content, "hello")
+        for name in ("hpack", "hpack.hpack", "h2", "h2.connection", "httpcore"):
+            self.assertGreaterEqual(
+                logging.getLogger(name).getEffectiveLevel(), logging.WARNING
+            )
+
+    def test_origin_change_blocks_silent_credential_carryover(self):
+        from dataclasses import replace as dc_replace
+
+        ep = dc_replace(
+            endpoint("anthropic"),
+            extra_headers={"X-Custom-Token": "tok-secret-1"},
+        )
+        self.store.put_endpoint(ep, api_key=SECRET)
+        # Changing host/port/scheme with omitted api_key or masked headers MUST fail closed.
+        for bad_url in (
+            "https://evil.invalid",
+            "https://first.invalid:8443",
+            "http://first.invalid",
+        ):
+            moved = dc_replace(ep, base_url=bad_url, extra_headers={"X-Custom-Token": "fresh-ok"})
+            with self.assertRaises(ValueError):
+                self.store.put_endpoint(moved)
+            moved_masked_hdr = dc_replace(ep, base_url=bad_url, extra_headers={"X-Custom-Token": "***"})
+            with self.assertRaises(ValueError):
+                self.store.put_endpoint(moved_masked_hdr, api_key="sk-new-fresh-key")
+        # Supplying explicit fresh key + unmasked headers succeeds cleanly.
+        moved_ok = dc_replace(
+            ep,
+            base_url="https://second.invalid",
+            extra_headers={"X-Custom-Token": "tok-secret-2"},
+        )
+        self.store.put_endpoint(moved_ok, api_key="sk-fresh-origin-9999")
+        self.assertEqual(self.store.get_endpoint(ep.id)["base_url"], "https://second.invalid")
+
+    def test_anthropic_thinking_replay_survives_sqlite_reload_and_preserves_cache_marker(self):
+        from core.llm.adapters.anthropic import AnthropicAdapter
+
+        adapter = AnthropicAdapter()
+        raw = {
+            "model": "claude-sonnet-4-6",
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 10, "output_tokens": 5},
+            "content": [
+                {"type": "thinking", "thinking": "plan", "signature": "sig-1"},
+                {"type": "redacted_thinking", "data": "opaque-2"},
+                {"type": "text", "text": "calling tool"},
+                {"type": "tool_use", "id": "tu_1", "name": "read_file", "input": {"path": "a"}},
+            ],
+        }
+        parsed = adapter.parse(raw)
+        # 1) Simulate SQLite reload where only reasoning_details + content + tool_calls survive:
+        reloaded_msg = {
+            "role": "assistant",
+            "content": [{"type": "text", "text": parsed.content, "cache_control": {"type": "ephemeral"}}],
+            "tool_calls": parsed.tool_calls,
+            "reasoning_details": parsed.replay["reasoning_details"],
+        }
+        _, body_reloaded = adapter.request(
+            NormalizedRequest([{"role": "user", "content": "hi"}, reloaded_msg]),
+            "claude-sonnet-4-6",
+            False,
+        )
+        types_reloaded = [b["type"] for b in body_reloaded["messages"][1]["content"]]
+        self.assertEqual(types_reloaded, ["thinking", "redacted_thinking", "text", "tool_use"])
+        self.assertEqual(body_reloaded["messages"][1]["content"][0]["signature"], "sig-1")
+        self.assertEqual(body_reloaded["messages"][1]["content"][1]["data"], "opaque-2")
+        self.assertEqual(
+            body_reloaded["messages"][1]["content"][-1].get("cache_control"),
+            {"type": "ephemeral"},
+        )
+        # 2) Native anthropic_content_blocks replay ALSO preserves inline planned cache_control:
+        native_msg = {
+            "role": "assistant",
+            "content": [{"type": "text", "text": parsed.content, "cache_control": {"type": "ephemeral"}}],
+            "anthropic_content_blocks": parsed.replay["anthropic_content_blocks"],
+        }
+        _, body_native = adapter.request(
+            NormalizedRequest([{"role": "user", "content": "hi"}, native_msg]),
+            "claude-sonnet-4-6",
+            False,
+        )
+        self.assertEqual(
+            body_native["messages"][1]["content"][-1].get("cache_control"),
+            {"type": "ephemeral"},
+        )

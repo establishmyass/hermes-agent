@@ -11,10 +11,19 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from threading import RLock
 from typing import Protocol
+from urllib.parse import urlsplit
 
 from cryptography.fernet import Fernet
 
 from .types import FailoverGroup, ProviderEndpoint
+
+
+def _canonical_origin(url: str) -> tuple[str, str, int]:
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    port = parts.port or (443 if scheme == "https" else 80)
+    return (scheme, host, port)
 
 
 class SecretCipher(Protocol):
@@ -146,14 +155,22 @@ class EndpointStore:
         )
         with self._lock, self._db:
             headers = dict(endpoint.extra_headers)
+            self._db.execute("BEGIN IMMEDIATE")
+            row = self._db.execute(
+                "SELECT config, headers, secret FROM endpoints WHERE id=?",
+                (endpoint.id,),
+            ).fetchone()
+            if row is not None:
+                old_base_url = json.loads(row[0]).get("base_url", "")
+                if _canonical_origin(old_base_url) != _canonical_origin(endpoint.base_url):
+                    if (api_key is None and bool(row[2])) or "***" in headers.values():
+                        raise ValueError(
+                            "Changing an endpoint origin requires fresh credentials"
+                        )
             if "***" in headers.values():
                 # A masked read-edit-write must preserve the latest secret, even across connections.
-                self._db.execute("BEGIN IMMEDIATE")
-                row = self._db.execute(
-                    "SELECT headers FROM endpoints WHERE id=?", (endpoint.id,)
-                ).fetchone()
                 old = (
-                    json.loads(_cipher_value(self._cipher.decrypt, row[0]))
+                    json.loads(_cipher_value(self._cipher.decrypt, row[1]))
                     if row
                     else {}
                 )

@@ -58,14 +58,43 @@ def _tool_result(block: Json) -> Json:
     return result
 
 
+_NON_CACHEABLE_ASSISTANT_BLOCKS = {"thinking", "redacted_thinking", "tool_result"}
+
+
+def _apply_planned_cache_control(blocks: list[Json], cache_control: Json | None) -> None:
+    if not cache_control:
+        return
+    for idx in range(len(blocks) - 1, -1, -1):
+        if blocks[idx].get("type") not in _NON_CACHEABLE_ASSISTANT_BLOCKS:
+            blocks[idx] = {**blocks[idx], "cache_control": cache_control}
+            return
+
+
 def _blocks(msg: Json) -> list[Json]:
     content = msg.get("content")
+    inline_cc = (
+        next(
+            (
+                part["cache_control"]
+                for part in content
+                if isinstance(part, dict)
+                and part.get("type") != "tool_result"
+                and "cache_control" in part
+            ),
+            None,
+        )
+        if msg["role"] == "assistant" and isinstance(content, list)
+        else None
+    )
+    planned_cc = msg.get("cache_control") or inline_cc
     if msg["role"] == "assistant" and msg.get("anthropic_content_blocks"):
         blocks = [
             _tool_result(b) if b["type"] == "tool_result" else dict(b)
             for b in msg["anthropic_content_blocks"]
         ]
-    elif msg["role"] == "tool":
+        _apply_planned_cache_control(blocks, planned_cc)
+        return blocks
+    if msg["role"] == "tool":
         return [
             _tool_result(
                 {
@@ -75,29 +104,34 @@ def _blocks(msg: Json) -> list[Json]:
                 }
             )
         ]
-    else:
-        blocks = []
-        if isinstance(content, list):
-            for part in content:
-                if part["type"] == "tool_result":
-                    blocks.append(_tool_result(part))
-                elif msg["role"] == "assistant":
-                    blocks.append(_block(part))
-                elif part["type"] in _INPUT_BLOCKS:
-                    blocks.append(_block(_input_data(part)))
-        if isinstance(content, str) and content:
-            blocks.append({"type": "text", "text": content})
-        for call in msg.get("tool_calls", []) if msg["role"] == "assistant" else ():
-            fn = call["function"]
-            blocks.append(
-                {
-                    "type": "tool_use",
-                    "id": call["id"],
-                    "name": fn["name"],
-                    "input": json.loads(fn["arguments"]),
-                }
-            )
-    if blocks and blocks[-1]["type"] != "tool_result" and "cache_control" in msg:
+    blocks = []
+    if msg["role"] == "assistant" and isinstance(msg.get("reasoning_details"), list):
+        for detail in msg["reasoning_details"]:
+            if isinstance(detail, dict) and detail.get("type") in ("thinking", "redacted_thinking"):
+                blocks.append(dict(detail))
+    if isinstance(content, list):
+        for part in content:
+            if part["type"] == "tool_result":
+                blocks.append(_tool_result(part))
+            elif msg["role"] == "assistant":
+                blocks.append(_block(part))
+            elif part["type"] in _INPUT_BLOCKS:
+                blocks.append(_block(_input_data(part)))
+    if isinstance(content, str) and content:
+        blocks.append({"type": "text", "text": content})
+    for call in msg.get("tool_calls", []) if msg["role"] == "assistant" else ():
+        fn = call["function"]
+        blocks.append(
+            {
+                "type": "tool_use",
+                "id": call["id"],
+                "name": fn["name"],
+                "input": json.loads(fn["arguments"]),
+            }
+        )
+    if msg["role"] == "assistant":
+        _apply_planned_cache_control(blocks, planned_cc)
+    elif blocks and blocks[-1]["type"] != "tool_result" and "cache_control" in msg:
         blocks[-1]["cache_control"] = msg["cache_control"]
     return blocks
 
@@ -174,6 +208,12 @@ class AnthropicAdapter:
             "tool_use": "tool_calls",
             "refusal": "content_filter",
         }.get(body.get("stop_reason"), "stop")
+        replay: Json = {"anthropic_content_blocks": blocks}
+        reasoning_details = [
+            dict(b) for b in blocks if b.get("type") in ("thinking", "redacted_thinking")
+        ]
+        if reasoning_details:
+            replay["reasoning_details"] = reasoning_details
         return NormalizedResponse(
             text,
             calls,
@@ -182,7 +222,7 @@ class AnthropicAdapter:
                 inputs, outputs, inputs + outputs, cached, thoughts_used, created
             ),
             stop,
-            {"anthropic_content_blocks": blocks},
+            replay,
             body.get("model", ""),
         )
 
