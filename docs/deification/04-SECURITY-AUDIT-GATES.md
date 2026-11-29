@@ -1,7 +1,7 @@
-# Deification — Codex Security Gate & Adversarial Audit Playbook (v1)
+# Deification — Security Gate & Adversarial Verification Checklist (v2)
 
-> **Audience:** Codex (Security Approval Gate) and Antigravity (Integrator).  
-> **Rule:** No work package with a Codex Gate merges into `deify/main` until every invariant below has a passing automated test or documented adversarial verification report signed `SECURITY-APPROVED`.
+> **Audience:** Antigravity (`agy`) — direct implementer and adversarial self-auditor.  
+> **Rule:** Every trust boundary (`TB-1`–`TB-6`) below must be backed by automated regression tests and verified green before each milestone closes.
 
 ---
 

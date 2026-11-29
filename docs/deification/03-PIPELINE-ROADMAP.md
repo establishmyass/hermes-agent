@@ -1,99 +1,55 @@
-# Deification — Multi-Agent Pipeline & Milestone Roadmap (v1.2)
+# Deification — Solo-Antigravity Milestone Roadmap (v2.0)
 
-> **Operating Model (Updated):** **Antigravity (`agy`)** is the Global Planner, Architect, Contract Owner, and Integrator. **Codex** is the Primary Implementation Workhorse and Fresh Read-Only Security Audit Gate across all remaining milestones (M1–M4). **Claude Code is retired** (zero further dispatches). **Pi** remains standby backup only.
-
----
-
-## 1. Pipeline Operating Model
-
-### 1.1 Roles & Ownership
-
-| Agent | Role | Owns |
-| :--- | :--- | :--- |
-| **Antigravity (`agy`)** | **Global Planner, Chief Architect & Integrator** | Master blueprint, contracts (`02-CONTRACTS.md`), work-package specifications, worktree dispatch, cross-layer integration & merges onto `deify/main`, final milestone verification. |
-| **Codex** | **Primary Workhorse + Fresh Read-Only Security Gate** | Implements all remaining work packages (`WP-02`..`WP-16`) in real `git worktree`s via `scripts/dispatch_lane.sh codex-build` (full contract & architecture context), and executes fresh `--sandbox read-only` adversarial security audits (`codex-audit`) on every security gate before merge. |
-| **Pi** | **Standby Backup Only** | Emergency overflow/failover only if Codex is unavailable. |
-
-### 1.2 Standard Work-Package Flow
-
-```text
-  [Antigravity Plan & Contract] ──▶ [Codex Build Worktree] ──▶ [Fresh Codex Read-Only Audit] ──▶ [Antigravity Integrate & Merge]
-```
-
-### 1.3 Mandatory Sanitization Checklist Before Dispatching Any Ticket to Claude Code
-Before handing a brief in `docs/deification/tickets/clean-room/` to Claude Code, Antigravity MUST verify:
-- [ ] **Self-contained:** Does NOT instruct Claude Code to read `01-ARCHITECTURE.md`, `03-PIPELINE-ROADMAP.md`, or `04-SECURITY-AUDIT-GATES.md`.
-- [ ] **Zero domain/intent leakage:** No mention of pentesting, security research, commercial targets, VPS topology, Host Broker auth flows, or operator identity.
-- [ ] **Zero real data:** Only synthetic fixtures, generic placeholder names (`example.invalid`, `usr_test_1`, `ws_demo_1`), and pure technical interfaces.
-- [ ] **Strict file fence:** Explicitly lists allowed files and forbidden paths (`broker/`, `deploy/`, `docs/deification/`, secrets/auth modules).
+> **Operating Model:** **Antigravity (`agy`)** directly owns planning, architecture, implementation, adversarial security self-audit, testing, and integration on `deify/main`. External CLI agents (Codex, Claude Code, Pi) and multi-worktree dispatch lanes are retired.
 
 ---
 
-## 2. Phased Vertical Milestones (M0 → M4)
+## 1. Engineering Principles
 
-### Milestone 0 — Repo Baseline & Clean Branch Setup
-| WP | Title | Primary | Gate / Audit | Scope & Output |
-| :--- | :--- | :--- | :--- | :--- |
-| **WP-00** | Fork integration branch & lean test harness | **Antigravity** | Antigravity | Cut `deify/main`; lock canonical blueprint & contracts; add `scripts/deify_check.sh` and baseline tests. |
-
----
-
-### Milestone 1 — Amputation, 4-Wire LLM Core & Rootless Container
-| WP | Title | Primary | Lane | Scope | Gate |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **WP-01** | Surface & bloat amputation + slim admin CLI | **Claude Code** | `CLEAN-ROOM` | Pure structural deletion of unused frontends/tools/platforms and slimming `hermes_cli/main.py` per self-contained ticket `tickets/clean-room/WP-01-amputation.md`. | Antigravity + Codex spot-check |
-| **WP-02** | 4-Wire LLM Adapter Library & Failover Router | **Claude Code** | `CLEAN-ROOM` | Pure Python library `core/llm/` implementing 4 wire protocols (`openai_chat`, `openai_responses`, `anthropic`, `gemini`), ordered failover groups, and pluggable encrypted store interface (no live keys). | **Codex `G-SEC-1`** |
-| **WP-03** | Built-in ~14-Tool Consolidation & Audio Interfaces | **Claude Code** | `CLEAN-ROOM` | Consolidate `toolsets.py` to core tools + clean `ASRProvider`/`TTSProvider` ABCs + stub client interface for external host RPC; remove legacy regex files while preserving subprocess env allowlisting. | **Codex `G-SEC-2`** |
-| **WP-04** | Multi-stage Rootless `Dockerfile`, Compose & Egress Rules | **Codex** | `SECURITY` | Hardened multi-stage `deploy/Dockerfile` (pinned SQLite + Chromium, non-root, read-only rootfs, zero compilers/docker-cli), `deploy/compose.yaml` with optional SearXNG/ASR/TTS/Caddy profiles, and metadata/host-loopback egress block rules. | **Codex `G-CONT-1`** + Antigravity |
+1. **One Clean Spine (`core/` + `broker/` + `frontend/` + `deploy/`):** Treat `core/` (`llm`, `storage`, `kernel`, `server`, `vps_client.py`) as the canonical architecture and remove leftover legacy Hermes server/plugin-loader paths instead of maintaining parallel ghosts.
+2. **Container-Native Security Without Operator Censorship:**
+   - Dedicated broker-exclusive HTTPS approval origin (`approve.<domain>`) separate from the container PWA origin (`agent.<domain>`).
+   - `PluginHost` defaults to `bwrap` + `libseccomp` on bare hosts, with an explicit opt-in `container_subprocess` mode (scrubbed env, `RLIMIT_AS`, `close_fds`, parent-side capability enforcement, crash-restart budgets) for nested rootless `cap_drop: [ALL]` containers.
+   - Zero artificial regex nanny filters blocking authorized operator tooling (`nmap`, `nuclei`, `curl`, fuzzers, custom scripts).
+3. **Real Verification Gate:** Every milestone must pass `scripts/deify_check.sh` across active stacks (Python, Go `-race` + static build, Frontend typecheck/Vitest/Vite build) plus targeted P0/P1 trust-boundary tests (`TB-1`–`TB-6`) before advancing.
+4. **Upstream Seam Preserved:** Keep `main` untouched (`1d15aad1df`) for selective upstream cherry-picks of turn-loop, prompt-cache, or compression improvements.
 
 ---
 
-### Milestone 2 — Go Host Broker, Multi-User RBAC & Project Workspaces
-| WP | Title | Primary | Lane | Scope | Gate |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **WP-05** | Go VPS Host Broker Core (`broker/`) | **Codex** | `SECURITY` | Static Go binary per **Contract A**: Unix-socket NDJSON JSON-RPC 2.0, `SO_PEERCRED`, `/etc/agent-broker/policy.yaml`, Tier 0 & Tier 1 ops, fail-closed Tier 2 stub, hash-chained `audit.jsonl`, `deploy/agent-broker.service`. | **Codex `G-BRK-1`** (fresh adversarial pass) + Antigravity |
-| **WP-06** | Go Broker Tier 2 WebAuthn/TOTP + `vps_control` Client | **Codex** | `SECURITY` | Host-verified Passkey/TOTP `/broker-auth/approve` endpoint bound to `SHA256(canonical_json(method, params))` + Python `vps_control` client + RBAC check. | **Codex `G-BRK-2`** (simulated container RCE) + Antigravity |
-| **WP-07** | SQLite Workspace, Session, RBAC & Usage Repository | **Claude Code** | `CLEAN-ROOM` | Pure Python SQLite WAL schema & repository layer (`users`, `workspaces`, `workspace_members`, `sessions`, `messages`, `usage_ledger`, `audit_events`), serialized turn lock, export `.tar.gz`, and wipe helpers against synthetic temp DBs. | **Codex `G-RBAC-1`** |
-| **WP-08** | Hardened FastAPI REST/WS/Auth/Audio Server | **Codex** | `SECURITY` | Wire **Contract D.1** with WebAuthn/TOTP session cookies, CSRF origin guards, one-use WS tickets, RBAC enforcement on every route, and server-side `/api/audio/*` relay. | **Codex `G-API-1`** + Antigravity |
+## 2. Four Shippable Milestones (A → D)
+
+### Milestone A — Lock the Backend Foundation ("Clean Spine")
+Consolidate and finish all backend foundation branches onto `deify/main`, remove temporary worktrees, and establish a 100% green Python + Go core:
+- [x] **WP-00:** Blueprint, contracts, and lean harness (`scripts/deify_check.sh`)
+- [x] **WP-01:** Amputation fork (`-2.23M` lines) + slim admin CLI (`hermes_cli/main.py`)
+- [x] **WP-05:** Go Host Broker Core (`broker/` Tier 0/1, `SO_PEERCRED`, host-signed principal tokens, hash-chained audit, restart-safe socket dir)
+- [x] **WP-07:** SQLite Multi-User RBAC, Project Workspaces, FTS5 `'secure-delete'` + WAL-truncated wipe, HMAC-signed exports (`core/storage/`)
+- [x] **WP-09:** Unified Cordis `apply(ctx)` Service Bus (`core/kernel/bus.py`, `manifest.py`, `types.py`)
+- [ ] **WP-03 Merge:** Core ~14-tool consolidation, FD-anchored workspace file ops, HTTP ASR/TTS providers, `vps_control` seam
+- [ ] **WP-02 Finish & Merge:** 4-wire LLM core (`core/llm/`) — HPACK/h2 log guard, origin-change credential protection, signed Anthropic thinking persistence across SQLite reload, Anthropic replay cache breakpoint preservation
+- [ ] **WP-06 Finish & Merge:** Go Host Broker Tier 2 WebAuthn/TOTP + `core/vps_client.py` — dedicated broker-exclusive approval origin (`pwa_origin != origin`), atomic audit-vs-expiry consistency, journaled HTTP denials, 65,536-byte `host.exec` frame cap, production systemd unit + CLI startup wiring
+- [ ] **WP-10 Finish & Merge:** Out-of-process `PluginHost` + legacy adapter (`core/kernel/`) — fail-closed remaining legacy in-process external plugin importers (`providers/`, `hermes_cli/web_server_dashboard.py`, `plugins/memory/`), explicit `container_subprocess` mode
+- [ ] **Hygiene:** Prune stale worktrees & merged branches; verify full `scripts/deify_check.sh` green
+
+### Milestone B — First Runnable End-to-End Product ("Living Vertical Slice")
+Deliver a runnable, login-protected, browser-accessible agent with team collaboration and essential control-plane views:
+- [ ] **`core/server/` (WP-08):** Hardened FastAPI server — WebAuthn Passkey + TOTP auth, HttpOnly `SameSite=Strict` cookies, strict CSRF `Origin` checks, default-deny RBAC, single-use 30s WebSocket tickets, live team chat rooms (`@agent` mode, presence, turn locks), workspace file browse/upload/signed-download/export/wipe, `/api/providers/*` CC-Switch CRUD, `/api/vps/*` broker bridge, `/api/audio/*` server-side ASR/TTS relay, `/api/usage` & `/api/audit`.
+- [ ] **`frontend/` MVP + Core Control Plane (WP-13 + core WP-14):** React + TypeScript + Vite + Tailwind PWA — auth screens, workspace switcher, streaming team room chat + voice push-to-talk, CC-Switch LLM provider/failover manager, workspace file browser, VPS status + dedicated-origin Tier 2 approval handoff card, usage & audit viewer.
+- [ ] **Local E2E Verification:** Real FastAPI + Vite build + Go broker integration test suite.
+
+### Milestone C — Extensibility Cornerstone ("Plugin Ecosystem & Creator Mode")
+Prove safe extensibility at the edges without bloating core:
+- [ ] **Creator Mode & Ephemeral Test Sandbox (WP-11):** Path-jailed `.staging/`, throwaway resource-capped sandbox runner (`256 MiB`, `15s`, zero network/secrets/broker), TOCTOU tree-hash freeze before promotion, hard escalation lock under Owner auto-approve, `tools/creator_tool.py`.
+- [ ] **Plugin UI Bridge & Management UI (WP-15 + remaining WP-14):** Safe declarative JSON-UI renderer + `sandbox="allow-scripts"` opaque-origin iframe + typed `postMessage` bridge + Creator Mode Staging Review UI.
+- [ ] **3 Reference Isolated Plugins (WP-12):** Evict `tools/mcp_*.py` → `plugins/mcp-client`, evict `tools/environments/ssh.py` → `plugins/remote-ssh`, add `plugins/channel-telegram`.
+
+### Milestone D — Hardened VPS Deploy Pack & Release Gate ("Deployable Fortress")
+Turnkey production deployment for a 4–8 GB CPU VPS with full `TB-1`–`TB-6` proof:
+- [ ] **Rootless Container & Modular Compose (WP-04 + WP-16):** Multi-stage `deploy/Dockerfile` (pinned SQLite `>= 3.51.3`, headless Chromium, UID `10001`, zero compilers/SUID/`docker-cli`, immutable `/opt/agent`, `tini`), `deploy/compose.yaml` (`read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, `/run/agent-broker:/run/agent-broker:ro`, profiles `public`/`searxng`/`local-voice`), `deploy/compose.tailscale.yaml`.
+- [ ] **Origin-Isolated Caddy, Egress Firewall & Broker Installer:** `deploy/Caddyfile` (`agent.<domain>` vs. broker-only `approve.<domain>`), `deploy/egress-firewall.sh` (blocks `169.254.169.254/32`, link-local, host loopback; unrestricted authorized outbound traffic), idempotent `deploy/install-broker.sh`, and `deploy/README.md` runbook.
+- [ ] **Final `TB-1`–`TB-6` Adversarial Verification Sweep** & full `scripts/deify_check.sh --all` green.
 
 ---
 
-### Milestone 3 — Hybrid Cordis Plugin Kernel & Sandboxed Creator Mode
-| WP | Title | Primary | Lane | Scope | Gate |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **WP-09** | Unified Cordis `apply(ctx)` Service Bus Library | **Claude Code** | `CLEAN-ROOM` | Pure Python reversible `PluginContext` (`apply(ctx)`, atomic disposers, `ctx.inject(...)` DI, `plugin.yaml` schema parser) replacing Hermes's 6 legacy loaders. | Antigravity |
-| **WP-10** | Hardened Out-of-Process `PluginHost` + Legacy Adapter | **Codex** | `SECURITY` | Evolve `hermes_cli/plugin_host*.py` into capability-enforcing `core/kernel/host.py` (forced `tier: isolated`, env scrubbing, parent-side permission checks, crash budgets) + isolated legacy Hermes adapter. | **Codex `G-PLG-1`** + Antigravity |
-| **WP-11** | Creator Mode Ephemeral Test Sandbox & Promotion Gate | **Codex** | `SECURITY` | Build **Contract B.5**: `.staging/` isolation, throwaway test-sandbox runner (`network: none`, `secrets: []`, `256 MB`, `15s`), automated `apply`/`dispose` verifier, and strict escalation gate for Owner-authorized auto-approve. | **Codex `G-PLG-2`** + Antigravity |
-| **WP-12** | Reference Optional Plugins (MCP, Remote-SSH, Telegram) | **Claude Code** | `CLEAN-ROOM` | Pure plugin extractions onto the new `apply(ctx)` SDK (`plugins/mcp-client`, `plugins/remote-ssh`, `plugins/channel-telegram`) with mock unit tests. | Antigravity + Codex permission manifest review |
-
----
-
-### Milestone 4 — Clean-Slate React PWA, Sandboxed Plugin UI & VPS Deploy Pack
-| WP | Title | Primary | Lane | Scope | Gate |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **WP-13** | Clean-Slate React + TS + Vite + Tailwind PWA Shell | **Claude Code** | `CLEAN-ROOM` | Pure frontend SPA/PWA (`frontend/`): auth screens, workspace switcher, real-time room chat + `@agent` mentions + voice recorder UI, all developed against typed OpenAPI/WS mocks. | Antigravity |
-| **WP-14** | Control-Plane UI Views (Providers, Plugins, Files, Usage, Approvals UI) | **Claude Code** | `CLEAN-ROOM` | Pure React views for model endpoint/failover switcher, plugin list/manifest viewer, workspace file browser, usage charts, and approval dialog component (wired to Codex-audited auth endpoints). | **Codex `G-UI-1`** |
-| **WP-15** | Declarative JSON-UI Renderer & Sandboxed Iframe Component | **Claude Code** | `CLEAN-ROOM` | Pure React `frontend/src/plugin-bridge/`: safe declarative block renderer + `sandbox="allow-scripts"` iframe wrapper with typed `postMessage` bridge (strict CSP locked by Codex). | **Codex `G-UI-2`** (adversarial XSS/iframe escape) |
-| **WP-16** | Hardened VPS Deployment Pack & Full E2E Audit | **Codex + Antigravity** | `SECURITY` | Final `deploy/Caddyfile` (TLS, `/broker-auth/*` split routing, headers, rate limits), optional Tailscale override, `deploy/install-broker.sh`, and full `TB-1`..`TB-6` release sweep. | **Codex Final Release Audit** |
-
----
-
-## 3. Parallel Dependency Graph
-
-```text
-  WP-00 (Antigravity Baseline)
-    │
-    ├──▶ [Claude Code Clean-Room] WP-01 ──▶ WP-02 ──▶ WP-03 ──┐
-    │                                                         ├──▶ [Codex] WP-04 (Rootless Container)
-    ├──▶ [Codex Security Lane]    WP-05 ──▶ WP-06 ────────────┤ (M2 Security Core)
-    │                                                         │
-    └──▶ [Claude Code Clean-Room] WP-07 ──▶ [Codex] WP-08 ────┤
-                                                │             │
-                                                ├──▶ [Claude] WP-09 ──▶ [Codex] WP-10 ──▶ [Codex] WP-11 ──▶ [Claude] WP-12
-                                                │
-                                                └──▶ [Claude] WP-13 ──▶ WP-14 ──▶ WP-15 ──▶ [Codex + Agy] WP-16
-```
-
-> **Wave 1 Parallel Launch (Zero File Overlap):**
-> - **Claude Code** starts `WP-01` using ONLY `docs/deification/tickets/clean-room/WP-01-amputation.md` (zero exposure to other architecture docs).
-> - **Codex** starts `WP-05` (`broker/`) in parallel using `docs/deification/tickets/WP-05-go-broker-core.md` + `02-CONTRACTS.md` + `04-SECURITY-AUDIT-GATES.md`.
+## 3. Checkpoint Cadence
+Pause at the end of each milestone (**A → B → C → D**) with a concise verification summary before starting the next milestone.
