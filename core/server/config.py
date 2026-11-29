@@ -98,7 +98,7 @@ class ServerConfig:
         origins = tuple(o.strip() for o in raw_origins.split(",") if o.strip())
         approval_origin = os.environ.get(
             "DEIFY_BROKER_APPROVAL_ORIGIN",
-            "http://127.0.0.1:9443" if dev_http else "https://approve.example.invalid",
+            "http://approve.localhost:9443" if dev_http else "https://approve.example.invalid",
         )
         rp_id = os.environ.get("DEIFY_RP_ID") or origin_hostname(origins[0])
         key_file = os.environ.get("DEIFY_MASTER_KEY_FILE")

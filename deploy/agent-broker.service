@@ -18,7 +18,8 @@ RuntimeDirectoryMode=0700
 StateDirectory=agent-broker
 StateDirectoryMode=0700
 # Only /run/agent-broker is shared with the agent container; /run/agent-broker-auth
-# is shared solely with the host Caddy proxy (chgrp caddy via tmpfiles/installer).
+# is owned by broker:caddy (0750) and shared solely with the Caddy proxy.
+ExecStartPre=+/usr/bin/chgrp caddy /run/agent-broker-auth
 ExecStartPre=/usr/bin/chmod 0750 /run/agent-broker
 ExecStartPre=/usr/bin/chmod 0750 /run/agent-broker-auth
 # A running container pins this directory across broker stops and starts.
@@ -31,8 +32,8 @@ RestartSec=2s
 KillMode=mixed
 TimeoutStopSec=12s
 NoNewPrivileges=yes
-# Grant CAP_NET_ADMIN for Tier 2 firewall.apply (nft netlink); keep all other caps dropped.
-AmbientCapabilities=
+# Grant CAP_NET_ADMIN for Tier 2 firewall.apply (/usr/sbin/nft netlink); keep all other caps dropped.
+AmbientCapabilities=CAP_NET_ADMIN
 CapabilityBoundingSet=CAP_NET_ADMIN
 ProtectSystem=strict
 ReadWritePaths=/etc/systemd/system /var/log/agent-broker /var/lib/agent-broker /run/agent-broker /run/agent-broker-lock /run/agent-broker-auth

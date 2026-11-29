@@ -96,3 +96,17 @@ func TestTier1KeyMustLoadFromRegularFile(t *testing.T) {
 		}
 	}
 }
+
+func TestDeployPolicyExampleParses(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "..", "deploy", "policy.example.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Parse(data)
+	if err != nil {
+		t.Fatalf("deploy/policy.example.yaml failed Parse: %v", err)
+	}
+	if cfg.Label != ManagedLabel || len(cfg.PeerUIDs) == 0 || len(cfg.PeerGIDs) == 0 {
+		t.Fatalf("unexpected parsed deploy policy: %+v", cfg)
+	}
+}

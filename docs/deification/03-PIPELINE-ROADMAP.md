@@ -45,9 +45,9 @@ Prove safe extensibility at the edges without bloating core:
 
 ### Milestone D — Hardened VPS Deploy Pack & Release Gate ("Deployable Fortress")
 Turnkey production deployment for a 4–8 GB CPU VPS with full `TB-1`–`TB-6` proof:
-- [ ] **Rootless Container & Modular Compose (WP-04 + WP-16):** Multi-stage `deploy/Dockerfile` (pinned SQLite `>= 3.51.3`, headless Chromium, UID `10001`, zero compilers/SUID/`docker-cli`, immutable `/opt/agent`, `tini`), `deploy/compose.yaml` (`read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, `/run/agent-broker:/run/agent-broker:ro`, profiles `public`/`searxng`/`local-voice`), `deploy/compose.tailscale.yaml`.
-- [ ] **Origin-Isolated Caddy, Egress Firewall & Broker Installer:** `deploy/Caddyfile` (`agent.<domain>` vs. broker-only `approve.<domain>`), `deploy/egress-firewall.sh` (blocks `169.254.169.254/32`, link-local, host loopback; unrestricted authorized outbound traffic), idempotent `deploy/install-broker.sh`, and `deploy/README.md` runbook.
-- [ ] **Final `TB-1`–`TB-6` Adversarial Verification Sweep** & full `scripts/deify_check.sh --all` green.
+- [x] **Rootless Container & Modular Compose (WP-04 + WP-16):** Multi-stage `deploy/Dockerfile` (pinned SQLite `>= 3.51.3`, headless Chromium, UID `10001`, zero compilers/SUID/`docker-cli`, immutable `/opt/agent`, `tini`), `deploy/compose.yaml` (`read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, `/run/agent-broker:/run/agent-broker:ro`, profiles `public`/`searxng`/`local-voice`), `deploy/compose.tailscale.yaml`.
+- [x] **Origin-Isolated Caddy, Egress Firewall & Broker Installer:** `deploy/Caddyfile` (`agent.<domain>` vs. broker-only `approve.<domain>`), `deploy/egress-firewall.sh` (blocks `169.254.169.254/32`, link-local, host loopback; unrestricted authorized outbound traffic), idempotent `deploy/install-broker.sh`, and `deploy/README.md` runbook.
+- [x] **Final `TB-1`–`TB-6` Adversarial Verification Sweep** & full `scripts/deify_check.sh --all` green.
 
 ---
 
