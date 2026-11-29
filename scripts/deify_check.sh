@@ -80,6 +80,8 @@ run_python() {
   # Run from tests/deification to use isolated pytest.ini and avoid parent conftest.py
   if [ -n "${HERMES_PYTHON:-}" ] && [ -x "${HERMES_PYTHON}" ] && "${HERMES_PYTHON}" -c 'import pytest' 2>/dev/null; then
     PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}" TZ=UTC LANG=C.UTF-8 PYTHONHASHSEED=0 "${HERMES_PYTHON}" -m pytest -q --noconftest -o addopts="" tests/deification
+  elif [ -x "$REPO_ROOT/.venv/bin/python" ] && "$REPO_ROOT/.venv/bin/python" -c 'import pytest' 2>/dev/null; then
+    PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}" TZ=UTC LANG=C.UTF-8 PYTHONHASHSEED=0 "$REPO_ROOT/.venv/bin/python" -m pytest -q --noconftest -o addopts="" tests/deification
   elif python3 -c 'import pytest' 2>/dev/null; then
     PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}" TZ=UTC LANG=C.UTF-8 PYTHONHASHSEED=0 python3 -m pytest -q --noconftest -o addopts="" tests/deification
   else

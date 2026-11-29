@@ -25,11 +25,11 @@ Consolidate and finish all backend foundation branches onto `deify/main`, remove
 - [x] **WP-05:** Go Host Broker Core (`broker/` Tier 0/1, `SO_PEERCRED`, host-signed principal tokens, hash-chained audit, restart-safe socket dir)
 - [x] **WP-07:** SQLite Multi-User RBAC, Project Workspaces, FTS5 `'secure-delete'` + WAL-truncated wipe, HMAC-signed exports (`core/storage/`)
 - [x] **WP-09:** Unified Cordis `apply(ctx)` Service Bus (`core/kernel/bus.py`, `manifest.py`, `types.py`)
-- [ ] **WP-03 Merge:** Core ~14-tool consolidation, FD-anchored workspace file ops, HTTP ASR/TTS providers, `vps_control` seam
-- [ ] **WP-02 Finish & Merge:** 4-wire LLM core (`core/llm/`) — HPACK/h2 log guard, origin-change credential protection, signed Anthropic thinking persistence across SQLite reload, Anthropic replay cache breakpoint preservation
-- [ ] **WP-06 Finish & Merge:** Go Host Broker Tier 2 WebAuthn/TOTP + `core/vps_client.py` — dedicated broker-exclusive approval origin (`pwa_origin != origin`), atomic audit-vs-expiry consistency, journaled HTTP denials, 65,536-byte `host.exec` frame cap, production systemd unit + CLI startup wiring
-- [ ] **WP-10 Finish & Merge:** Out-of-process `PluginHost` + legacy adapter (`core/kernel/`) — fail-closed remaining legacy in-process external plugin importers (`providers/`, `hermes_cli/web_server_dashboard.py`, `plugins/memory/`), explicit `container_subprocess` mode
-- [ ] **Hygiene:** Prune stale worktrees & merged branches; verify full `scripts/deify_check.sh` green
+- [x] **WP-03 Merge:** Core ~14-tool consolidation, FD-anchored workspace file ops, HTTP ASR/TTS providers, `vps_control` seam
+- [x] **WP-02 Finish & Merge:** 4-wire LLM core (`core/llm/`) — HPACK/h2 log guard, origin-change credential protection, signed Anthropic thinking persistence across SQLite reload, Anthropic replay cache breakpoint preservation
+- [x] **WP-06 Finish & Merge:** Go Host Broker Tier 2 WebAuthn/TOTP + `core/vps_client.py` — dedicated broker-exclusive approval origin (`pwa_origin != origin`), atomic audit-vs-expiry consistency, journaled HTTP denials, 65,536-byte `host.exec` frame cap, production systemd unit + CLI startup wiring
+- [x] **WP-10 Finish & Merge:** Out-of-process `PluginHost` + legacy adapter (`core/kernel/`) — fail-closed remaining legacy in-process external plugin importers (`providers/`, `hermes_cli/web_server_dashboard.py`, `plugins/memory/`), explicit `container_subprocess` mode
+- [x] **Hygiene:** Prune stale worktrees & merged branches; verify full `scripts/deify_check.sh` green
 
 ### Milestone B — First Runnable End-to-End Product ("Living Vertical Slice")
 Deliver a runnable, login-protected, browser-accessible agent with team collaboration and essential control-plane views:
