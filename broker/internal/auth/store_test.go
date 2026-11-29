@@ -26,7 +26,7 @@ func TestPasskeyBindsRPOriginUserVerificationAndAction(t *testing.T) {
 		t.Fatal(err)
 	}
 	pub, _ := x509.MarshalPKIXPublicKey(&key.PublicKey)
-	creds := Credentials{Actor: "owner", Origin: "https://owner.example", RPID: "owner.example", CredentialID: b64.EncodeToString([]byte("fixture")), PublicKey: pub}
+	creds := Credentials{Actor: "owner", Origin: "https://owner.example", PWAOrigin: "https://app.example", RPID: "owner.example", CredentialID: b64.EncodeToString([]byte("fixture")), PublicKey: pub}
 	s, err := Open(creds, filepath.Join(t.TempDir(), "state"), func(audit.Event) error { return nil }, time.Now)
 	if err != nil {
 		t.Fatal(err)
@@ -92,7 +92,7 @@ func TestPasskeyBindsRPOriginUserVerificationAndAction(t *testing.T) {
 func TestRestartRetainsTOTPReplayAndLockout(t *testing.T) {
 	dir := t.TempDir()
 	state := filepath.Join(dir, "state")
-	c := Credentials{Actor: "owner", RPID: "owner.example", Origin: "https://owner.example", TOTP: Base32.EncodeToString([]byte("12345678901234567890"))}
+	c := Credentials{Actor: "owner", RPID: "owner.example", Origin: "https://owner.example", PWAOrigin: "https://app.example", TOTP: Base32.EncodeToString([]byte("12345678901234567890"))}
 	now := time.Unix(59, 0)
 	open := func() *Store {
 		s, err := Open(c, state, func(audit.Event) error { return nil }, func() time.Time { return now })
@@ -138,5 +138,56 @@ func TestRestartRetainsTOTPReplayAndLockout(t *testing.T) {
 	}
 	if _, err := Load(path); err == nil {
 		t.Fatal("world-readable credentials accepted")
+	}
+}
+
+func TestCredentialsRejectSharedPWAOriginAndAuditClockSkewAgrees(t *testing.T) {
+	shared := Credentials{
+		Actor:     "owner",
+		Origin:    "https://agent.example",
+		PWAOrigin: "https://agent.example",
+		RPID:      "agent.example",
+		TOTP:      Base32.EncodeToString([]byte("12345678901234567890")),
+	}
+	if err := shared.Validate(); err == nil {
+		t.Fatal("accepted identical approval and PWA origin")
+	}
+	sameHost := shared
+	sameHost.PWAOrigin = "https://agent.example:8443"
+	if err := sameHost.Validate(); err == nil {
+		t.Fatal("accepted approval origin sharing hostname with PWA origin")
+	}
+	// Advance clock past deadline DURING audit append: HTTP result, receipt state, and ledger MUST agree.
+	now := time.Unix(59, 0)
+	var logged []audit.Event
+	c := Credentials{
+		Actor:     "owner",
+		Origin:    "https://approve.example",
+		PWAOrigin: "https://agent.example",
+		RPID:      "approve.example",
+		TOTP:      Base32.EncodeToString([]byte("12345678901234567890")),
+	}
+	s, err := Open(c, filepath.Join(t.TempDir(), "state"), func(e audit.Event) error {
+		logged = append(logged, e)
+		now = now.Add(TTL + time.Second)
+		return nil
+	}, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	p, err := s.Request("clock-skew", audit.Event{Tier: 2, Method: "host.exec"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Approve(p.ID, p.Hash, "287082", nil); err != nil {
+		t.Fatalf("expected approval to agree with committed audit event, got %v", err)
+	}
+	if len(logged) != 1 || logged[0].Decision != "approved" {
+		t.Fatalf("unexpected audit events: %+v", logged)
+	}
+	// Once clock is past TTL, Consume() still fails closed.
+	if s.Consume(p.ID, p.Hash) {
+		t.Fatal("expired grant was consumed after TTL")
 	}
 }

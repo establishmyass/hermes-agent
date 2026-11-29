@@ -55,6 +55,7 @@ func enroll(args []string) error {
 	flags := flag.NewFlagSet("enroll-owner", flag.ContinueOnError)
 	var c auth.Credentials
 	flags.StringVar(&c.Origin, "origin", "", "HTTPS approval origin serving only host-trusted content")
+	flags.StringVar(&c.PWAOrigin, "pwa-origin", "", "container PWA HTTPS origin (must differ from --origin)")
 	flags.StringVar(&c.RPID, "rp-id", "", "exact approval hostname")
 	flags.StringVar(&c.Actor, "actor", "", "owner user ID")
 	device := flags.String("device", "", "optional host FIDO2 device, e.g. /dev/hidraw1 (ES256 with user verification)")

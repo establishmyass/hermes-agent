@@ -42,8 +42,16 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; connect-src 'self'; script-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'")
+	select {
+	case h.slots <- struct{}{}:
+		defer func() { <-h.slots }()
+	default:
+		w.WriteHeader(429)
+		return
+	}
 	if r.Method == http.MethodPost {
 		if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" {
+			h.store.RecordHTTPDenial("sec_fetch_site", "")
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
@@ -51,14 +59,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	origin := h.store.Origin()
 	origins := r.Header.Values("Origin")
 	if r.Host != strings.TrimPrefix(origin, "https://") || (len(origins) != 0 && (len(origins) != 1 || origins[0] != origin)) || (r.Method == http.MethodPost && len(origins) != 1) {
+		h.store.RecordHTTPDenial("origin_or_host", "")
 		w.WriteHeader(403)
-		return
-	}
-	select {
-	case h.slots <- struct{}{}:
-		defer func() { <-h.slots }()
-	default:
-		w.WriteHeader(429)
 		return
 	}
 	switch {
@@ -106,6 +108,7 @@ func (h *handler) approve(w http.ResponseWriter, r *http.Request) {
 	}
 	cookie, err := r.Cookie(cookieName)
 	if err != nil || len(cookie.Value) != 43 {
+		h.store.RecordHTTPDenial("missing_cookie", "")
 		w.WriteHeader(403)
 		return
 	}
@@ -123,6 +126,7 @@ func (h *handler) approve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !hmac.Equal([]byte(p.Binding), []byte(h.binding(cookie.Value, p.ID))) {
+		h.store.RecordHTTPDenial("session_binding", p.ID)
 		w.WriteHeader(403)
 		return
 	}

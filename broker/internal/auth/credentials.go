@@ -33,16 +33,29 @@ func Random(n int) ([]byte, error) { b := make([]byte, n); _, err := rand.Read(b
 type Credentials struct {
 	Actor        string `json:"actor_user_id"`
 	Origin       string `json:"origin"`
+	PWAOrigin    string `json:"pwa_origin"`
 	RPID         string `json:"rp_id"`
 	TOTP         string `json:"totp_secret,omitempty"`
 	CredentialID string `json:"credential_id,omitempty"` // WebAuthn base64url
 	PublicKey    []byte `json:"public_key,omitempty"`    // DER SubjectPublicKeyInfo, ES256
 }
 
+func validHTTPSOrigin(raw string) (*url.URL, bool) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Hostname() == "" || raw != "https://"+u.Host || strings.ContainsAny(u.Hostname(), "\r\n\x00*") {
+		return nil, false
+	}
+	return u, true
+}
+
 func (c Credentials) Validate() error {
-	u, err := url.Parse(c.Origin)
-	if err != nil || u.Scheme != "https" || u.User != nil || u.Hostname() == "" || c.Origin != "https://"+u.Host || u.Hostname() != c.RPID || strings.ContainsAny(c.RPID, "\r\n\x00*") || !Identifier.MatchString(c.Actor) {
+	u, ok := validHTTPSOrigin(c.Origin)
+	if !ok || u.Hostname() != c.RPID || !Identifier.MatchString(c.Actor) {
 		return errors.New("expected an owner ID and an exact HTTPS origin and RP hostname")
+	}
+	pwa, ok := validHTTPSOrigin(c.PWAOrigin)
+	if !ok || c.PWAOrigin == c.Origin || strings.EqualFold(pwa.Hostname(), u.Hostname()) {
+		return errors.New("approval origin must be distinct from the container PWA origin and hostname")
 	}
 	if c.TOTP == "" && c.CredentialID == "" {
 		return errors.New("owner has no authentication factor")

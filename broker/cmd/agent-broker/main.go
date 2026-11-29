@@ -36,6 +36,7 @@ func run(args []string, now func() time.Time, prepareTier2 rpc.Tier2Operations) 
 	path := flags.String("policy", "/etc/agent-broker/policy.yaml", "host policy (JSON subset of YAML)")
 	insecure := flags.Bool("dev-insecure-policy", false, "allow a test policy with insecure ownership or mode")
 	auditPath := flags.String("audit", "/var/log/agent-broker/audit.jsonl", "audit log in a host-owned directory")
+	stateFile := flags.String("state-file", "", "durable owner auth replay/lockout state (defaults to /var/lib/agent-broker/owner-auth-state.json or sibling of --audit)")
 	timeout := flags.Duration("timeout", 30*time.Second, "request deadline including read, operation and write (maximum 30s)")
 	maxConn := flags.Int("max-connections", 64, "maximum active connections (1-64)")
 	engine := flags.String("container-runtime", "docker", "local socket client: docker or podman")
@@ -71,7 +72,14 @@ func run(args []string, now func() time.Time, prepareTier2 rpc.Tier2Operations) 
 	if err != nil {
 		return err
 	}
-	statePath := filepath.Join(filepath.Dir(*auditPath), "owner-auth-state.json")
+	statePath := *stateFile
+	if statePath == "" {
+		if *auditPath == "/var/log/agent-broker/audit.jsonl" {
+			statePath = "/var/lib/agent-broker/owner-auth-state.json"
+		} else {
+			statePath = filepath.Join(filepath.Dir(*auditPath), "owner-auth-state.json")
+		}
+	}
 	for _, private := range []string{*authSocket, *credentials, statePath} {
 		rel, err := filepath.Rel(filepath.Dir(*socket), private)
 		if err != nil || filepath.IsLocal(rel) {

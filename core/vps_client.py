@@ -1,6 +1,7 @@
 """Unix-socket transport for the host broker. Install during service startup."""
 
 import json
+import os
 import socket
 import time
 import uuid
@@ -86,3 +87,14 @@ class SystemControlClient:
                 "approval_id", "action_hash", "expires_at", "summary")}}
         return {"status": "denied" if code in {-32001, -32003} else "error",
                 "code": code, "error": error["message"]}
+
+
+def install_from_env(*, principal_issuer: PrincipalIssuer | None = None,
+                     force: bool = False) -> SystemControlClient | None:
+    """Bind SystemControlClient during server startup when the host broker socket is present."""
+    socket_path = os.environ.get("AGENT_BROKER_SOCKET", "/run/agent-broker/broker.sock")
+    if not force and not os.path.exists(socket_path):
+        return None
+    client = SystemControlClient(socket_path, principal_issuer=principal_issuer)
+    client.install()
+    return client

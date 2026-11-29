@@ -57,8 +57,8 @@ def broker(broker_binary, passkey):
             "allowed_peer_gids": [os.getgid()], "tier1_hmac_key_file": str(root / "key")}))
         der = passkey.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
         (root / "owner").write_text(json.dumps(dict(actor_user_id="operator", origin=ORIGIN,
-            rp_id="owner.example", credential_id=b64url(b"test-key"), public_key=base64.b64encode(der).decode(),
-            totp_secret=base64.b32encode(SECRET).decode())))
+            pwa_origin="https://app.example", rp_id="owner.example", credential_id=b64url(b"test-key"),
+            public_key=base64.b64encode(der).decode(), totp_secret=base64.b32encode(SECRET).decode())))
         (root / "owner").chmod(0o600)
         command = [broker_binary, "-test.run=^TestPythonBroker$", "--", root / "clock",
                    "-policy", root / "policy", "-dev-insecure-policy", "-credentials", root / "owner",
@@ -137,6 +137,25 @@ def test_tool_and_broker_lifecycle(broker):
     target = "/".join((pending["approval_id"], pending["action_hash"]))
     assert [r["decision"] for r in records if r["target"] == target] == [
         "approval_required", "deny", "approved", "allow", "completed", "deny"]
+    http_denials = [r for r in records if r["method"] == "broker-auth.http" and r["decision"] == "deny"]
+    assert len(http_denials) == 2
+
+
+def test_install_from_env_binds_production_client(tmp_path, monkeypatch):
+    from core.vps_client import install_from_env
+    from hermes_cli.main import configure_runtime_services
+
+    fake_sock = tmp_path / "broker.sock"
+    fake_sock.write_text("")
+    monkeypatch.setenv("AGENT_BROKER_SOCKET", str(fake_sock))
+    try:
+        client = configure_runtime_services()
+        assert client is not None and client.socket_path == str(fake_sock)
+        assert registry.is_toolset_available("system_control")
+    finally:
+        set_system_control_client(None)
+    monkeypatch.setenv("AGENT_BROKER_SOCKET", str(tmp_path / "missing.sock"))
+    assert install_from_env() is None
 
 
 def test_socket_cannot_grant_approval(broker):

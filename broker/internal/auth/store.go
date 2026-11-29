@@ -91,9 +91,28 @@ func Open(c Credentials, path string, appendEvent func(audit.Event) error, now f
 	}
 	return s, nil
 }
-func (s *Store) Close() error   { return s.lock.Close() }
-func (s *Store) Owner() string  { return s.credentials.Actor }
-func (s *Store) Origin() string { return s.credentials.Origin }
+func (s *Store) Close() error     { return s.lock.Close() }
+func (s *Store) Owner() string    { return s.credentials.Actor }
+func (s *Store) Origin() string   { return s.credentials.Origin }
+func (s *Store) PWAOrigin() string { return s.credentials.PWAOrigin }
+
+// RecordHTTPDenial journals HTTP-layer rejections on /broker-auth/* (origin, host, cookie, binding).
+func (s *Store) RecordHTTPDenial(reason, approvalID string) {
+	if s.audit == nil {
+		return
+	}
+	target := reason
+	if approvalID != "" && len(approvalID) <= 64 {
+		target = approvalID + ":" + reason
+	}
+	_ = s.audit(audit.Event{
+		Tier:      2,
+		Method:    "broker-auth.http",
+		Decision:  "deny",
+		ErrorCode: -32003,
+		Target:    target,
+	})
+}
 func (s *Store) save() error {
 	dir, err := os.Open(filepath.Dir(s.path))
 	if err != nil {
@@ -220,8 +239,12 @@ func (s *Store) Approve(id, hash, code string, a *Assertion) error {
 		outcome = ErrInvalid
 	default:
 		if s.verify(code, a, r, now) {
-			event.Decision = "approved"
-			event.ErrorCode = 0
+			if !s.now().Before(r.deadline) {
+				outcome = ErrInvalid
+			} else {
+				event.Decision = "approved"
+				event.ErrorCode = 0
+			}
 		} else {
 			outcome = ErrInvalid
 			s.state.Failures = slices.DeleteFunc(s.state.Failures, func(t time.Time) bool { return !t.After(now.Add(-15 * time.Minute)) })
@@ -240,12 +263,12 @@ func (s *Store) Approve(id, hash, code string, a *Assertion) error {
 		return err
 	}
 	if outcome == nil {
+		// Audit committed the approval decision evaluated before disk flush.
+		// Mark receipt approved so HTTP status, receipt state, and durable ledger agree;
+		// any later Consume() past r.deadline still fails closed with -32003.
 		s.mu.Lock()
-		defer s.mu.Unlock()
-		if !s.now().Before(r.deadline) {
-			return ErrInvalid
-		}
 		r.approved = true
+		s.mu.Unlock()
 	}
 	return outcome
 }

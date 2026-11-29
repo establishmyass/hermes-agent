@@ -13,10 +13,14 @@ User=broker
 Group=agent-container
 SupplementaryGroups=systemd-journal
 ExecStart=/usr/local/sbin/agent-broker
-RuntimeDirectory=agent-broker agent-broker-lock
+RuntimeDirectory=agent-broker agent-broker-lock agent-broker-auth
 RuntimeDirectoryMode=0700
-# Only the socket directory is shared with the container.
+StateDirectory=agent-broker
+StateDirectoryMode=0700
+# Only /run/agent-broker is shared with the agent container; /run/agent-broker-auth
+# is shared solely with the host Caddy proxy (chgrp caddy via tmpfiles/installer).
 ExecStartPre=/usr/bin/chmod 0750 /run/agent-broker
+ExecStartPre=/usr/bin/chmod 0750 /run/agent-broker-auth
 # A running container pins this directory across broker stops and starts.
 RuntimeDirectoryPreserve=yes
 LogsDirectory=agent-broker
@@ -27,8 +31,11 @@ RestartSec=2s
 KillMode=mixed
 TimeoutStopSec=12s
 NoNewPrivileges=yes
-CapabilityBoundingSet=
+# Grant CAP_NET_ADMIN for Tier 2 firewall.apply (nft netlink); keep all other caps dropped.
+AmbientCapabilities=
+CapabilityBoundingSet=CAP_NET_ADMIN
 ProtectSystem=strict
+ReadWritePaths=/etc/systemd/system /var/log/agent-broker /var/lib/agent-broker /run/agent-broker /run/agent-broker-lock /run/agent-broker-auth
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
@@ -38,7 +45,7 @@ ProtectKernelLogs=yes
 ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes
-RestrictAddressFamilies=AF_UNIX
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes

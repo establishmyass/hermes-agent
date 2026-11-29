@@ -23,7 +23,7 @@ func TestTier2SocketAndOwnerRoute(t *testing.T) {
 	clock.Store(59) // RFC 6238 SHA1 vector (six-digit truncation).
 	var browser http.Handler
 	f := setup(t, KernelPeer{}, 5*time.Second, 8, nil, func(s *Server) {
-		creds := auth.Credentials{Actor: "owner", Origin: origin, RPID: "owner.example", TOTP: auth.Base32.EncodeToString([]byte("12345678901234567890"))}
+		creds := auth.Credentials{Actor: "owner", Origin: origin, PWAOrigin: "https://app.example", RPID: "owner.example", TOTP: auth.Base32.EncodeToString([]byte("12345678901234567890"))}
 		store, err := auth.Open(creds, filepath.Join(t.TempDir(), "state"), s.Handler.Audit.Append, func() time.Time { return time.Unix(clock.Load(), 0) })
 		if err != nil {
 			t.Fatal(err)

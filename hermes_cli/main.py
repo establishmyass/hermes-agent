@@ -62,7 +62,7 @@ def _build_minimal_parser() -> argparse.ArgumentParser:
 
     # serve
     serve_p = subparsers.add_parser("serve", help="Start dashboard server")
-    serve_p.set_defaults(func=cmd_stub)
+    serve_p.set_defaults(func=cmd_serve)
 
     # user
     user_p = subparsers.add_parser("user", help="User management")
@@ -81,6 +81,19 @@ def _build_minimal_parser() -> argparse.ArgumentParser:
     doctor_p.set_defaults(func=cmd_stub)
 
     return parser
+
+
+def configure_runtime_services():
+    """Bind container-side runtime transports (host broker client) during startup."""
+    from core.vps_client import install_from_env
+
+    return install_from_env()
+
+
+def cmd_serve(args):
+    """Startup entry point for the hardened API server (wired in Milestone B)."""
+    configure_runtime_services()
+    cmd_stub(args)
 
 
 def cmd_stub(args):
