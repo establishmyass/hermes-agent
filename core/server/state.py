@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from typing import Any, Callable
 
+from core.kernel.bus import ServiceKernel
+from core.kernel.creator import CreatorManager
+from core.kernel.loader import PluginLoader
 from core.llm.router import FailoverRouter
 from core.llm.store import EndpointStore
 from core.storage import (
@@ -57,7 +61,22 @@ class ServerState:
         self.auth_service = AuthService(config, clock=clock)
         self.ws_hub: Any = None  # Attached by ws.py during app initialization
 
+        sandbox_mode = os.environ.get("DEIFY_PLUGIN_SANDBOX_MODE", "bwrap")
+        if sandbox_mode not in ("bwrap", "container_subprocess"):
+            sandbox_mode = "bwrap"
+        self.plugin_kernel = ServiceKernel()
+        self.plugin_loader = PluginLoader(
+            self.plugin_kernel,
+            sandbox_mode=sandbox_mode,
+        )
+        self.creator = CreatorManager(self.config.data_root, loader=self.plugin_loader)
+
     def close(self) -> None:
+        for pid in list(self.plugin_loader._hosts):
+            try:
+                self.plugin_loader.unmount(pid)
+            except Exception:
+                pass
         with self.db_lock:
             self.conn.close()
         self.llm_store.close()

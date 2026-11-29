@@ -540,6 +540,11 @@ class ServiceKernel:
         entry = self._tools.get(tool_name)
         return entry[1] if entry else None
 
+    def get_tool_owner(self, tool_name: str) -> str | None:
+        """Return the owning plugin_id for a registered tool, or None."""
+        entry = self._tools.get(tool_name)
+        return entry[0] if entry else None
+
     def list_tools(self) -> list[ToolSpec]:
         """List all registered tools."""
         return [spec for _, spec in self._tools.values()]
@@ -547,6 +552,10 @@ class ServiceKernel:
     def list_routes(self) -> list[RouteSpec]:
         """List all registered routes."""
         return [spec for _, spec in self._routes.values()]
+
+    def list_ui_slots(self) -> list[UISlotSpec]:
+        """List all registered UI slots."""
+        return [spec for _, spec in self._ui_slots.values()]
 
 
 class _InjectionWatcher:

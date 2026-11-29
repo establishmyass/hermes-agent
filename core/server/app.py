@@ -16,6 +16,7 @@ from core.vps_client import SystemControlClient
 from .auth import router as auth_router, validate_csrf_origin
 from .config import ServerConfig
 from .routes_audio import router as audio_router
+from .routes_plugins import router as plugins_router
 from .routes_providers import router as providers_router
 from .routes_usage import router as usage_router
 from .routes_vps import router as vps_router
@@ -101,6 +102,7 @@ def create_app(
     app.include_router(ws_router)
     app.include_router(workspaces_router)
     app.include_router(providers_router)
+    app.include_router(plugins_router)
     app.include_router(vps_router)
     app.include_router(audio_router)
     app.include_router(usage_router)
