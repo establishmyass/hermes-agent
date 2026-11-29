@@ -1,3 +1,4 @@
+import type { MountedPlugin, StagedPlugin } from "../features/plugins/PluginsView";
 import type {
   AuditEvent,
   ChatMessage,
@@ -193,4 +194,25 @@ export const api = {
     const qs = workspaceId ? `?workspace_id=${encodeURIComponent(workspaceId)}` : "";
     return request<{ events: AuditEvent[] }>(`/api/audit${qs}`);
   },
+
+  // Plugins & Creator Mode
+  listPlugins: () => request<{ plugins: MountedPlugin[] }>("/api/plugins"),
+  listStagedPlugins: () => request<{ staged: StagedPlugin[] }>("/api/plugins/staging"),
+  approveStagedPlugin: (pluginId: string, rev: string, owner_granted_tier1 = false) =>
+    request<{ staged: StagedPlugin }>(`/api/plugins/staging/${encodeURIComponent(pluginId)}/approve`, {
+      method: "POST",
+      body: JSON.stringify({ rev, owner_granted_tier1 }),
+    }),
+  rejectStagedPlugin: (pluginId: string, rev: string) =>
+    request<{ staged: StagedPlugin }>(`/api/plugins/staging/${encodeURIComponent(pluginId)}/reject`, {
+      method: "POST",
+      body: JSON.stringify({ rev }),
+    }),
+  removePlugin: (pluginId: string) =>
+    request<{ removed: boolean }>(`/api/plugins/${encodeURIComponent(pluginId)}/remove`, { method: "POST" }),
+  invokePluginRpc: (pluginId: string, action: string, params: Record<string, unknown>) =>
+    request<{ ok: boolean; result: unknown }>(`/api/plugins/${encodeURIComponent(pluginId)}/rpc`, {
+      method: "POST",
+      body: JSON.stringify({ action, params }),
+    }),
 };

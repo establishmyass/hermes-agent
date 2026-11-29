@@ -4,12 +4,13 @@ import type { Tier2ApprovalChallenge, User, Workspace } from "./api/types";
 import { LoginView } from "./features/auth/LoginView";
 import { ChatRoomView } from "./features/chat/ChatRoomView";
 import { FilesView } from "./features/files/FilesView";
+import { PluginsView } from "./features/plugins/PluginsView";
 import { ProvidersView } from "./features/providers/ProvidersView";
 import { UsageAuditView } from "./features/usage/UsageAuditView";
 import { VPSControlView } from "./features/vps/VPSControlView";
 import { WorkspaceSidebar } from "./features/workspaces/WorkspaceSidebar";
 
-type Tab = "chat" | "files" | "vps" | "providers" | "usage";
+type Tab = "chat" | "files" | "vps" | "providers" | "plugins" | "usage";
 
 export function App() {
   const [booting, setBooting] = useState(true);
@@ -72,6 +73,7 @@ export function App() {
     { id: "files", label: "Files" },
     ...(user.role !== "viewer" ? [{ id: "vps" as Tab, label: "VPS" }] : []),
     ...(user.role === "owner" ? [{ id: "providers" as Tab, label: "Providers" }] : []),
+    { id: "plugins", label: "Plugins" },
     { id: "usage", label: "Usage & Audit" },
   ];
 
@@ -152,6 +154,8 @@ export function App() {
         <main className="min-h-0 flex-1 overflow-y-auto">
           {tab === "providers" && user.role === "owner" ? (
             <ProvidersView />
+          ) : tab === "plugins" ? (
+            <PluginsView user={user} />
           ) : tab === "usage" ? (
             <UsageAuditView user={user} workspaceId={activeWorkspaceId} />
           ) : !activeWorkspaceId ? (
