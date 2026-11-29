@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import subprocess
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Dict
 
 from tools.tts_command_provider import _get_provider_section as _get_stt_section
@@ -39,7 +42,9 @@ ELEVENLABS_STT_BASE_URL = os.getenv("ELEVENLABS_STT_BASE_URL", "https://api.elev
 
 SUPPORTED_FORMATS = {".mp3", ".mp4", ".mpeg", ".mpga", ".m4a", ".wav", ".webm", ".ogg", ".oga", ".opus", ".aac", ".flac", ".caf"}
 LOCAL_NATIVE_AUDIO_FORMATS = {".wav", ".aiff", ".aif"}
-MAX_FILE_SIZE = 25 * 1024 * 1024  # 25 MB
+HARD_MAX_AUDIO_BYTES = 25 * 1024 * 1024
+HARD_MAX_TIMEOUT_SEC = 120.0
+MAX_FILE_SIZE = HARD_MAX_AUDIO_BYTES
 
 # Per-provider model catalogs keyed by ``stt.<provider>`` section, default first. This one table
 # feeds the `hermes tools` picker, the dashboard selects and the auto-correction sets below.
@@ -66,6 +71,35 @@ BUILTIN_STT_PROVIDERS = frozenset({
     "local", "local_command", "groq", "openai", "mistral", "xai", "elevenlabs", "deepinfra"})
 # Built-in providers that upload audio to a remote API.
 CLOUD_STT_PROVIDERS = frozenset(BUILTIN_STT_PROVIDERS - {"local", "local_command"})
+
+
+_private_audio_request = ContextVar("private_audio_request", default=False)
+
+
+def _keep_transport_log(record: logging.LogRecord) -> bool:
+    return not _private_audio_request.get()
+
+
+@contextmanager
+def private_audio_request():
+    """HTTP libraries log peer-controlled reason phrases, headers and SDK exceptions."""
+    # These libraries propagate to arbitrary application handlers. Gate their emitting loggers
+    # in this request's context only, including loggers created lazily by the transports.
+    for name in ("httpx", "httpcore.connection", "httpcore.proxy", "httpcore.socks",
+                 "httpcore.http11", "httpcore.http2", "openai._base_client", "urllib3.connectionpool"):
+        logging.getLogger(name).addFilter(_keep_transport_log)
+    token = _private_audio_request.set(True)
+    try:
+        yield
+    finally:
+        _private_audio_request.reset(token)
+
+
+def redact_audio_credentials(text: str, *keys: str) -> str:
+    for key in keys:
+        if key:
+            text = text.replace(key, "[redacted]")
+    return re.sub(r"(?i)\bBearer[ \t]+[A-Za-z0-9._~+/=-]+", "Bearer [redacted]", text)
 
 
 def _error_result(error: str, **extra: Any) -> dict[str, Any]:

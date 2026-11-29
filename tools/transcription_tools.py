@@ -22,10 +22,12 @@ from tempfile import TemporaryDirectory
 from typing import Optional, Dict, Any
 
 from utils import is_truthy_value
+from tools.file_tools_paths import workspace_root
+from tools.audio_http_providers import HttpOpenAICompatibleASRProvider
 from tools.transcription_common import (
     BUILTIN_STT_PROVIDERS, CLOUD_STT_PROVIDERS, DEFAULT_ELEVENLABS_STT_MODEL,
     DEFAULT_GROQ_STT_MODEL, DEFAULT_LOCAL_MODEL, DEFAULT_MISTRAL_STT_MODEL, DEFAULT_PROVIDER,
-    DEFAULT_STT_MODEL, LOCAL_STT_COMMAND_ENV, LOCAL_STT_LANGUAGE_ENV,
+    DEFAULT_STT_MODEL, HARD_MAX_AUDIO_BYTES, LOCAL_STT_COMMAND_ENV, LOCAL_STT_LANGUAGE_ENV, MAX_FILE_SIZE,
     normalize_xai_stt_model, _error_result, _get_stt_section, _ok_result)
 from tools.transcription_audio import (
     _convert_caf_to_wav, _prepare_audio_for_transcription, _trim_silence_for_cloud_stt,
@@ -431,7 +433,8 @@ def _read_block_error(file_path: str) -> Optional[dict[str, Any]]:
 
 
 def _transcribe_prepared_audio(
-    file_path: str, model: Optional[str] = None, source: Optional[str] = None) -> dict[str, Any]:
+    file_path: str, model: Optional[str] = None, source: Optional[str] = None,
+    *, stt_config: Optional[dict] = None) -> dict[str, Any]:
     """Transcribe a validated audio file with the configured STT provider. ``model`` overrides the
     config default; ``source`` is a caller-surface label (``"gateway"``, ``"voice_mode"``) forwarded
     to the ``pre_transcription`` hook only."""
@@ -440,7 +443,8 @@ def _transcribe_prepared_audio(
     error = _read_block_error(file_path) or _validate_audio_file(file_path, enforce_size_limit=False)
     if error:
         return error
-    stt_config = _load_stt_config()
+    if stt_config is None:
+        stt_config = _load_stt_config()
     if not is_stt_enabled(stt_config):
         return _error_result("STT is disabled in config.yaml (stt.enabled: false).")
     provider = _get_provider(stt_config)
@@ -448,7 +452,7 @@ def _transcribe_prepared_audio(
     with ExitStack() as cleanup:
         # Never overwrite a neighboring WAV or leave converted voice notes behind.
         if remote and Path(file_path).suffix.lower() == ".caf":
-            work_dir = cleanup.enter_context(TemporaryDirectory(prefix="hermes-caf-", ignore_cleanup_errors=True))
+            work_dir = cleanup.enter_context(TemporaryDirectory(prefix="hermes-caf-", dir=workspace_root.get(), ignore_cleanup_errors=True))
             file_path = _convert_caf_to_wav(file_path, work_dir)
             if not file_path:
                 return _error_result("CAF audio could not be converted to WAV.")
@@ -458,7 +462,7 @@ def _transcribe_prepared_audio(
             if trimmed:
                 file_path = trimmed
                 cleanup.callback(shutil.rmtree, os.path.dirname(trimmed), ignore_errors=True)
-        if remote:
+        if remote and provider != HttpOpenAICompatibleASRProvider.name:
             limit = upload_limit(provider, _limit_model_name(provider, stt_config, model))
             if exceeds_upload_limit(file_path, limit):
                 # Hints are resolved once for the whole recording, not once per segment.
@@ -536,6 +540,9 @@ def _route_stt_provider(
     if command_provider_config is not None:
         return _transcribe_command_stt(file_path, provider, command_provider_config, stt_config,
                                        model_override=model, language_override=language, prompt=prompt)
+    if provider == HttpOpenAICompatibleASRProvider.name:
+        backend = HttpOpenAICompatibleASRProvider.from_config(stt_config)
+        return backend.transcribe(file_path, model=model, language=language, prompt=prompt)
     # Plugin backend: reads ``stt.<provider>`` like built-ins; the ``model`` argument overrides it.
     plugin_result = _dispatch_to_plugin_provider(
         file_path, provider, stt_config, model=model or _get_stt_section(stt_config, provider).get("model"),
@@ -580,12 +587,23 @@ def transcribe_audio(
     source_error = _validate_audio_source_file(file_path, enforce_size_limit=is_silk)
     if source_error:
         return source_error
+    config = _load_stt_config()
+    provider = config.get("provider")
+    if provider == HttpOpenAICompatibleASRProvider.name and _resolve_command_stt_provider_config(provider, config) is None:
+        try:
+            limit = HttpOpenAICompatibleASRProvider.from_config(config).max_bytes
+        except ValueError as exc:
+            return _error_result(str(exc), provider=provider)
+    else:
+        limit = HARD_MAX_AUDIO_BYTES if source == "asr_transcribe" else None
+    if limit is not None and os.path.getsize(file_path) > limit:
+        return _error_result("Audio file exceeds the size limit.", provider=provider or "none")
     prepared_path, cleanup_dir, prep_error = _prepare_audio_for_transcription(file_path)
     if prep_error or prepared_path is None:
         return prep_error or _error_result("Audio preprocessing did not produce a file for transcription.")
     try:
         return (_validate_audio_file(prepared_path, enforce_size_limit=False)
-                or _transcribe_prepared_audio(prepared_path, model, source))
+                or _transcribe_prepared_audio(prepared_path, model, source, stt_config=config))
     finally:
         if cleanup_dir:
             shutil.rmtree(cleanup_dir, ignore_errors=True)

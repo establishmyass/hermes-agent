@@ -12,6 +12,7 @@ from pm import install_hint
 import asyncio
 import contextlib
 import datetime
+from dataclasses import replace
 import importlib.util
 import json
 import logging
@@ -24,7 +25,12 @@ from typing import Callable, Dict, Any, List, Optional
 
 import copy
 
+from agent.tts_provider import resolve_output_format
 from hermes_constants import display_hermes_home, get_hermes_dir
+from tools.audio_http_providers import HttpOpenAICompatibleTTSProvider
+from tools.transcription_common import HARD_MAX_AUDIO_BYTES
+from tools.file_operations_native import atomic_write as write_audio_file
+from tools.file_tools_paths import _resolve_path_for_task, bind_workspace_root, open_workspace_path_fd, workspace_root
 
 logger = logging.getLogger(__name__)
 
@@ -345,6 +351,15 @@ def _resolve_output_base(
         file_path = Path(output_path).expanduser()
         if command_provider_config is not None:
             file_path = _configured_command_tts_output_path(file_path, command_provider_config)
+        elif provider == HttpOpenAICompatibleTTSProvider.name:
+            if not file_path.name:
+                return None, _error_json("An audio output filename is required.")
+            file_path = file_path.with_suffix("." + resolve_output_format(file_path.suffix[1:]))
+        if workspace_root.get() is not None:
+            try:
+                file_path = _resolve_path_for_task(str(file_path))
+            except ValueError as exc:
+                return None, _error_json(str(exc))
         from agent.file_safety import is_write_approval_required, is_write_denied
         if is_write_denied(str(file_path)) or is_write_approval_required(str(file_path)):
             return None, _error_json(
@@ -357,7 +372,8 @@ def _resolve_output_base(
             ext = "ogg" if want_opus and provider in _NATIVE_OPUS_PROVIDERS else "mp3"
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         file_path = Path(_default_output_dir()) / f"tts_{timestamp}.{ext}"
-    file_path.parent.mkdir(parents=True, exist_ok=True)
+    if workspace_root.get() is None or not output_path:
+        file_path.parent.mkdir(parents=True, exist_ok=True)
     return file_path, None
 
 
@@ -388,6 +404,10 @@ def _text_to_speech_single(
             logger.info("Generating speech with command TTS provider '%s'...", provider)
             file_str = _generate_command_tts(
                 text, file_str, provider, command_provider_config, tts_config)
+        elif provider == HttpOpenAICompatibleTTSProvider.name:
+            backend = HttpOpenAICompatibleTTSProvider.from_config(tts_config)
+            file_str = backend.synthesize(text, file_str, voice=tts_config.get("voice"),
+                                          speed=tts_config.get("speed"), format=Path(file_str).suffix[1:])
         # Plugin-registered TTS backend (issue #30398). Fires when the configured provider is neither a
         # built-in nor a command-type entry, AND a plugin is registered under that name. The walrus binds
         # `_plugin_path` only when the dispatcher returns a path (i.e. a plugin was actually found); a None
@@ -496,23 +516,49 @@ def text_to_speech_tool(
                     provider, len(chunks), len(text), max_len)
     platform, want_opus = _session_platform()
     delivery_profile = _resolve_audio_delivery_profile(platform, tts_config)
+    if provider == HttpOpenAICompatibleTTSProvider.name and delivery_profile.max_file_bytes > HARD_MAX_AUDIO_BYTES:
+        delivery_profile = replace(delivery_profile, max_file_bytes=HARD_MAX_AUDIO_BYTES)
     base_path, error = _resolve_output_base(
         output_path, provider, command_provider_config, want_opus)
     if error:
         return error
+    # Codecs and delivery packers reopen filenames. Only publish completed artifacts to the workspace.
+    with contextlib.ExitStack() as cleanup:
+        destination = None
+        if workspace_root.get() is not None:
+            destination = base_path
+            private = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="hermes-tts-"))
+            base_path = Path(private) / destination.name
+        return _deliver_speech(chunks, base_path, destination, delivery_profile, bool(output_path),
+                               provider=provider, tts_config=tts_config, command_provider_config=command_provider_config,
+                               want_opus=want_opus, instructions=instructions)
+
+
+def _deliver_speech(chunks, base_path, destination, delivery_profile, explicit_path, *, provider, **single_kwargs):
     generated_artifacts: set[str] = set()
     final_paths: list[str] = []
     try:
-        encoded_paths, chunk_results = _synthesize_chunks(
-            chunks, base_path, generated_artifacts, provider=provider, tts_config=tts_config,
-            command_provider_config=command_provider_config, want_opus=want_opus,
-            instructions=instructions)
-        voice_compatible = bool(chunk_results) and all(bool(r.get("voice_compatible")) for r in chunk_results)
-        delivery_base = base_path.with_suffix(Path(encoded_paths[0]).suffix)
-        final_paths, combined_chunks = _build_audio_delivery_files(
-            encoded_paths, str(delivery_base), delivery_profile, voice_compatible=voice_compatible)
-        for path in final_paths:
-            logger.info("TTS audio saved: %s (%s bytes, provider: %s)", path, f"{os.path.getsize(path):,}", provider)
+        with bind_workspace_root(base_path.parent) if destination is not None else contextlib.nullcontext():
+            encoded_paths, chunk_results = _synthesize_chunks(
+                chunks, base_path, generated_artifacts, provider=provider, **single_kwargs)
+            voice_compatible = bool(chunk_results) and all(bool(r.get("voice_compatible")) for r in chunk_results)
+            delivery_base = base_path.with_suffix(Path(encoded_paths[0]).suffix)
+            final_paths, combined_chunks = _build_audio_delivery_files(
+                encoded_paths, str(delivery_base), delivery_profile, voice_compatible=voice_compatible)
+        if destination is not None:
+            # The default cache directory is server-selected. Explicit destinations use the caller's bound root.
+            with contextlib.nullcontext() if explicit_path else bind_workspace_root(destination.parent):
+                published = []
+                for path in final_paths:
+                    target = destination.parent / Path(path).name
+                    with os.fdopen(open_workspace_path_fd(base_path.parent, path), "rb") as audio:
+                        data = audio.read(delivery_profile.max_file_bytes + 1)
+                    if len(data) > delivery_profile.max_file_bytes:
+                        raise ValueError("Final TTS deliverable exceeds the audio size limit.")
+                    if error := write_audio_file(target, data, mode=0o600):
+                        raise ValueError(f"Could not publish workspace audio: {error}")
+                    published.append(str(target))
+                final_paths = published
         return json.dumps({
             "success": True, "file_path": final_paths[0], "file_paths": final_paths,
             "media_tag": _media_tag(final_paths, voice_compatible),
@@ -620,6 +666,12 @@ def check_tts_requirements() -> bool:
     provider = _get_provider(tts_config)
     if _resolve_command_provider_config(provider, tts_config) is not None:
         return True
+    if provider == HttpOpenAICompatibleTTSProvider.name:
+        try:
+            HttpOpenAICompatibleTTSProvider.from_config(tts_config)
+            return True
+        except ValueError:
+            return False
     check = _BUILTIN_REQUIREMENTS.get(provider)
     if check is not None:
         return bool(check()) or _ready_after_first_use_install(provider)

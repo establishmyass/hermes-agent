@@ -220,7 +220,9 @@ def systemd_user_bus_env(base_env: Optional[dict[str, str]] = None) -> dict[str,
     The returned copy is passed explicitly to the probe and every scoped spawn;
     ``os.environ`` is left unchanged.
     """
-    env = dict(os.environ if base_env is None else base_env)
+    # Probe/stop need only the bus. Worker spawns supply their already scrubbed shell environment.
+    env = (dict(base_env) if base_env is not None else
+           {k: os.environ[k] for k in ("PATH", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS") if k in os.environ})
     if not _IS_LINUX:
         return env
     configured = env.get("XDG_RUNTIME_DIR")

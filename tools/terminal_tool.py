@@ -51,7 +51,7 @@ from tools.terminal_tool_config import (
     translate_mounted_host_path,
 )
 from tools.terminal_tool_backends import (
-    _REQUIREMENT_CHECKERS, _VERCEL_SANDBOX_DEFAULT_CWD, _check_plugin_requirements,
+    _REQUIREMENT_CHECKERS, _check_plugin_requirements,
     _record_unavailable_reason, terminal_backend_unavailable_reason,
 )
 # display_hermes_home imported lazily at call site (stale-module safety during hermes update)
@@ -830,7 +830,7 @@ def _ensure_terminal_env_bridged() -> None:
 
 
 # Default cwd per backend; plugins may declare ``default_cwd``; anything else (container backends) is "/root".
-_DEFAULT_CWD_BY_BACKEND = {"ssh": "~", "vercel_sandbox": _VERCEL_SANDBOX_DEFAULT_CWD}
+_DEFAULT_CWD_BY_BACKEND = {"ssh": "~"}
 
 
 def _backend_default_cwd(env_type: str) -> str:

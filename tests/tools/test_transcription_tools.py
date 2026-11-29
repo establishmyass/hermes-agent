@@ -51,7 +51,7 @@ def sample_wav(tmp_path):
 def sample_ogg(tmp_path):
     """Create a fake OGG file for validation tests."""
     ogg_path = tmp_path / "test.ogg"
-    ogg_path.write_bytes(b"fake audio data")
+    ogg_path.write_bytes(b"OggS" + bytes(23))
     return str(ogg_path)
 
 @pytest.fixture
@@ -69,6 +69,7 @@ def oversized_wav(tmp_path):
 
     wav_path = tmp_path / "oversized.wav"
     with wav_path.open("wb") as audio_file:
+        audio_file.write(b"RIFF" + struct.pack("<I", MAX_FILE_SIZE - 7) + b"WAVE")
         audio_file.seek(MAX_FILE_SIZE)
         audio_file.write(b"\0")
     return str(wav_path)

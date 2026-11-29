@@ -32,7 +32,7 @@ from hermes_platform.host import facts
 from agent.redact import _is_secret_file_arg, redact_sensitive_text
 from tools.file_tools_paths import (
     _expand_tilde, _hosted_tilde, _path_resolution_warning, _resolve_base_dir, _resolve_entry_for_task,
-    _resolve_path_for_task)
+    _resolve_path_for_task, workspace_directory_fd, workspace_root)
 from tools.file_tools_write_guards import (
     _READ_DEDUP_STATUS_MESSAGE, _check_approval_required_write, _check_binary_document_write,
     _check_cross_profile_path, _check_protected_instruction_write, _check_sensitive_path,
@@ -648,7 +648,12 @@ def _denied_or_directory_listing(resolved, task_id: str) -> str | None:
         return tool_error(block_error)
     if _file_ops_uses_host_paths(_get_file_ops(task_id)) and os.path.isdir(resolved):
         cell = is_programmatic_read()  # a cell gets every entry; the model's table keeps to the read budget
-        listing = directory_listing(str(resolved), structured=cell, max_chars=None if cell else _get_max_read_chars())
+        opts = dict(structured=cell, max_chars=None if cell else _get_max_read_chars())
+        if (root := workspace_root.get()) is not None:
+            with workspace_directory_fd(root, resolved) as fd:
+                listing = directory_listing(str(resolved), **opts, dir_fd=fd)
+        else:
+            listing = directory_listing(str(resolved), **opts)
         return json.dumps(listing, ensure_ascii=False)
     return None
 
@@ -820,6 +825,8 @@ def _resolve_or_none(filepath: str, task_id: str, *, entry: bool = False) -> str
     try:
         return str((_resolve_entry_for_task if entry else _resolve_path_for_task)(filepath, task_id))
     except Exception:
+        if workspace_root.get() is not None:
+            raise
         return None
 
 

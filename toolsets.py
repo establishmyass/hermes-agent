@@ -8,20 +8,12 @@ from typing import Dict, List, Any, Set, Optional, Tuple
 # in `desktop_ui`/`project`, enabled per desktop-sourced session by the GUI gateway
 # (tui_gateway/server.py::_load_enabled_toolsets).
 _HERMES_CORE_TOOLS = [
-    "web_search", "web_extract",
     "terminal", "process_manage",
     "read_file", "write_file", "patch", "search_files",
-    "vision_analyze",
-    "skills_list", "skill_view", "skill_manage",
-    "browser_exec",  # THE browser: Python over CDP (browser-harness)
-    "browser_cdp", "browser_dialog",
-    "browser_vault",  # rides with the browser; deferred by default (tools.tool_search.defer)
-    "text_to_speech",
-    "todo_list", "memory",
-    "session_search",
-    "clarify",
-    "execute_code", "delegate_task",
-    "cronjob_manage",
+    "browser_exec", "browser_cdp", "browser_dialog",
+    "web_search", "web_extract", "vision_analyze",
+    "text_to_speech", "asr_transcribe",
+    "memory", "session_search", "cronjob_manage", "delegate_task", "vps_control",
 ]
 
 # Webhook payloads are untrusted third-party content: no file/system execution.
@@ -38,14 +30,11 @@ def _bundle(description, extras=()):
     return _ts(description, _HERMES_CORE_TOOLS + list(extras))
 
 
-def _core_without(*excluded, kanban=True):
-    """_HERMES_CORE_TOOLS minus *excluded* (and, unless kanban=True, every kanban_* tool); order preserved."""
-    return [t for t in _HERMES_CORE_TOOLS if t not in excluded and (kanban or not t.startswith("kanban_"))]
+def _core_without(*excluded):
+    return [tool for tool in _HERMES_CORE_TOOLS if tool not in excluded]
 
 
-# Coding posture: everything you reach for while pairing on code; drops messaging,
-# tts, cron, and delegating.
-_CODING_TOOLS = _core_without("text_to_speech", "cronjob_manage", kanban=False)
+_CODING_TOOLS = _core_without("text_to_speech", "asr_transcribe", "cronjob_manage")
 
 # Toolsets a CLIENT adds to its own sessions (tui_gateway/server.py::_gui_surface_toolsets), never
 # config: another surface lacking them made no configuration choice.
@@ -69,7 +58,7 @@ TOOLSETS = {
     # end-of-pipeline subtraction (#17309, #64503).
     "browser": _ts(
         "Browser automation: drive a real browser with Python over CDP (navigate, "
-        "click, type, extract, screenshots), raw CDP, dialogs and vault logins",
+        "click, type, extract, screenshots), raw CDP and dialogs",
         [t for t in _HERMES_CORE_TOOLS if t.startswith("browser_")],
     ),
     "cronjob": _ts(
@@ -83,11 +72,12 @@ TOOLSETS = {
         ["read_file", "write_file", "patch", "search_files"],
     ),
     "tts": _ts("Text-to-speech: convert text to audio with Edge TTS (free), ElevenLabs, OpenAI, or xAI", ["text_to_speech"]),
+    "asr": _ts("Transcribe speech from audio files", ["asr_transcribe"]),
+    "system_control": _ts("External system control", ["vps_control"]),
     "todo": _ts("Task planning and tracking for multi-step work", ["todo_list"]),
     "memory": _ts("Persistent memory across sessions (personal notes + user profile)", ["memory"]),
     "context_engine": _ts("Runtime tools exposed by the active context engine"),
     "session_search": _ts("Search and recall past conversations with summarization", ["session_search"]),
-    "connections": _ts("Remote connector discovery, execution, and account authorization", ["manage_connections"]),
     "project": _ts("Desktop Projects — create/switch named workspaces (GUI sessions only)", ["desktop_project"]),
     "bot_room": _ts("Verified text-only Group Chat turn capabilities"),
 
@@ -115,14 +105,14 @@ TOOLSETS = {
 
     # Scenario-specific toolsets
     "debugging": _ts("Debugging and troubleshooting toolkit", ["terminal", "process_manage"], includes=["web", "file"]),
-    "safe": _ts("Safe toolkit without terminal access", [], includes=["web", "vision", "image_gen"]),
+    "safe": _ts("Safe toolkit without terminal access", [], includes=["web", "vision"]),
 
     # Coding posture, auto-selected in a code workspace (agent/coding_context.py).
     # `desktop_ui` is folded in separately by the GUI gateway for desktop sessions.
     # posture=True: per-session posture, never auto-recovered into platform tool
     # config (see the non-configurable-toolset recovery loop in hermes_cli/tools_config.py).
     "coding": _ts(
-        "Coding-focused toolset: files, terminal, search, web docs, skills, todo, "
+        "Coding-focused toolset: files, terminal, search, web docs, "
         "delegate, vision, browser",
         _CODING_TOOLS,
         posture=True,
@@ -134,12 +124,12 @@ TOOLSETS = {
     "hermes-acp": _ts(
         "Editor integration (VS Code, Zed, JetBrains) — coding-focused tools without "
         "messaging, audio, or clarify UI",
-        [t for t in _CODING_TOOLS if t != "clarify"],
+        _CODING_TOOLS,
     ),
     "hermes-api-server": _ts(
         "OpenAI-compatible API server — full agent tools accessible via HTTP (no "
         "interactive UI tools like clarify or send_message)",
-        _core_without("text_to_speech", "clarify", "computer_use", kanban=False),
+        _core_without("text_to_speech"),
     ),
     "hermes-cli": _bundle("Full interactive CLI toolset - all default tools plus cronjob management"),
 

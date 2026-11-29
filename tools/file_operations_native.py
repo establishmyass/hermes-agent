@@ -14,16 +14,27 @@ import hashlib
 import os
 import secrets
 import stat
+from pathlib import Path
 from typing import Optional
 
+from tools.file_tools_paths import (
+    _open_workspace_file_at, open_workspace_path_fd, workspace_directory_fd, workspace_root,
+)
+
 _UTF8_BOM = b"\xef\xbb\xbf"
+
+
+def open_read_fd(path, flags=os.O_RDONLY):
+    if (root := workspace_root.get()) is not None:
+        return open_workspace_path_fd(root, path, flags)
+    return os.open(path, flags | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
 
 
 def _open_regular(path: str) -> Optional[int]:
     """fd of ``path`` when it is a regular file; None when missing; raises ``_NotRegular`` otherwise.
     One lookup with O_NONBLOCK, judged by fstat: a FIFO swapped in never blocks this thread."""
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        fd = open_read_fd(path)
     except FileNotFoundError:
         return None
     if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -46,11 +57,13 @@ def probe(path: str, want_text: bool) -> Optional[tuple[bool, Optional[bytes]]]:
         with open(fd, "rb") as fh:
             data = fh.read() if want_text else fh.read(4096)
     except OSError:
+        if workspace_root.get() is not None:
+            raise
         return None
     return data.startswith(_UTF8_BOM), data
 
 
-def atomic_write(path: str, data: bytes) -> Optional[str]:
+def atomic_write(path: str, data: bytes, *, mode: Optional[int] = None) -> Optional[str]:
     """Replace ``path`` with ``data`` atomically; None on success, else an error message.
 
     Same contract as the shell script: a symlink target is written through (the link survives),
@@ -61,33 +74,45 @@ def atomic_write(path: str, data: bytes) -> Optional[str]:
     The temp holds its final mode before the first byte lands: an existing target's temp is created
     0o600 and ``fchmod``-ed to the target's mode, so a private file's new contents are never readable
     through a wider temp (the shell script's ``mktemp`` 0600 temp gave the same guarantee)."""
-    target = os.path.realpath(path) if os.path.islink(path) else path
-    parent = os.path.dirname(target) or "."
     try:
-        os.makedirs(parent, exist_ok=True)
-        try:
-            mode: Optional[int] = stat.S_IMODE(os.stat(target).st_mode)
-        except FileNotFoundError:
-            mode = None
-        tmp = os.path.join(parent, f".hermes-tmp.{secrets.token_hex(6)}")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0),
-                     0o666 if mode is None else 0o600)
+        if (root := workspace_root.get()) is not None:
+            target = Path(path)
+            with workspace_directory_fd(root, target.parent, create=True) as parent:
+                try:
+                    fd = _open_workspace_file_at(parent, target.name, os.O_RDONLY)
+                except FileNotFoundError:
+                    pass
+                else:
+                    with os.fdopen(fd, "rb") as existing:
+                        if mode is None:
+                            mode = stat.S_IMODE(os.fstat(existing.fileno()).st_mode)
+                _replace_at(target.name, data, mode, parent)
+        else:
+            target = os.path.realpath(path) if os.path.islink(path) else path
+            os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+            if mode is None:
+                with contextlib.suppress(FileNotFoundError):
+                    mode = stat.S_IMODE(os.stat(target).st_mode)
+            _replace_at(target, data, mode, None)
     except OSError as e:
-        return f"{e.strerror or e}: {e.filename or target}"
-    try:
-        if mode is not None:
-            try:
-                os.fchmod(fd, mode)  # before any content: the bytes never sit in a wider file
-            except OSError:
-                pass  # best effort, as in the shell script (the temp then stays 0o600)
-        with open(fd, "wb") as fh:
-            fh.write(data)
-        os.replace(tmp, target)
-    except OSError as e:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        return f"{e.strerror or e}: {e.filename or target}"
+        return str(e)
     return None
+
+
+def _replace_at(target: str, data: bytes, mode: Optional[int], parent: Optional[int]) -> None:
+    tmp = os.path.join(os.path.dirname(target), f".hermes-tmp.{secrets.token_hex(12)}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666 if mode is None else 0o600, dir_fd=parent)
+    try:
+        with os.fdopen(fd, "wb") as output:
+            if mode is not None:
+                with contextlib.suppress(OSError):
+                    os.fchmod(fd, mode)
+            output.write(data)
+        os.replace(tmp, target, src_dir_fd=parent, dst_dir_fd=parent)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp, dir_fd=parent)
+        raise
 
 
 def sha256_of(path: str) -> Optional[str]:
@@ -101,6 +126,8 @@ def sha256_of(path: str) -> Optional[str]:
             for chunk in iter(lambda: fh.read(1 << 20), b""):
                 digest.update(chunk)
     except OSError:
+        if workspace_root.get() is not None:
+            raise
         return None
     return digest.hexdigest()
 

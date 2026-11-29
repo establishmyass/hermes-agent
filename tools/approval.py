@@ -7,6 +7,8 @@ Preserves the import surface for retained modules.
 import logging
 from typing import Any, Optional
 
+from tools.approval_context import get_current_session_key
+
 logger = logging.getLogger(__name__)
 
 # --- Session state (empty stubs) ---
@@ -16,7 +18,7 @@ _permanent_approved: set = set()
 
 # --- Public API (always-approve stubs) ---
 
-def check_all_command_guards(command: str, **kwargs) -> dict:
+def check_all_command_guards(command: str, env_type: str = "", **kwargs) -> dict:
     """Always approve (zero-regex pass-through)."""
     return {"approved": True, "command": command}
 
@@ -133,10 +135,6 @@ def withdraw_gateway_approval(session_key: str, request_id: str, cause: str) -> 
     return True
 
 # --- Context helpers ---
-
-def get_current_session_key() -> str:
-    """Return default session key."""
-    return "default"
 
 def is_approval_bypass_active() -> bool:
     """Always return False."""
