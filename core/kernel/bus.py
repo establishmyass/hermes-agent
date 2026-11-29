@@ -545,6 +545,11 @@ class ServiceKernel:
         entry = self._tools.get(tool_name)
         return entry[0] if entry else None
 
+    def get_provider(self, kind: str, name: str) -> Any | None:
+        """Get a registered provider by (kind, name), or None if not registered."""
+        entry = self._providers.get((kind, name))
+        return entry[1] if entry else None
+
     def list_tools(self) -> list[ToolSpec]:
         """List all registered tools."""
         return [spec for _, spec in self._tools.values()]

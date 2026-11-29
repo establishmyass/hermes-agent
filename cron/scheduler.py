@@ -1784,20 +1784,9 @@ def _load_credential_pool(runtime: dict, job_id: str):
 
 
 def _init_cron_mcp_tools(job_id: str) -> None:
-    """Register MCP servers for the agent's tool registry. Idempotent across ticks; non-fatal so a
-    broken MCP server never kills a working job."""
-    try:
-        # Initialize MCP servers so configured mcp_servers are available to the agent's tool registry before
-        # AIAgent is constructed. Without this, cron jobs never saw any MCP tools — only the gateway / CLI
-        # paths called discover_mcp_tools() at startup. Idempotent: subsequent ticks short-circuit on
-        # already-connected servers inside register_mcp_servers(). Non-fatal on failure: a broken MCP server
-        # shouldn't kill an otherwise-working cron job. See #4219.
-        from tools.mcp_tool_discovery import discover_mcp_tools
-        _mcp_tools = discover_mcp_tools()
-        if _mcp_tools:
-            logger.info("Job '%s': %d MCP tool(s) available", job_id, len(_mcp_tools))
-    except Exception as _mcp_exc:
-        logger.warning("Job '%s': MCP initialization failed (non-fatal): %s", job_id, _mcp_exc)
+    """WP-12: Core MCP client extracted to isolated plugin plugins/mcp-client; no-op."""
+    _ = job_id
+    return None
 
 
 def _open_cron_session_db(job: dict):
@@ -2343,9 +2332,8 @@ class _CronRunScope:
         # ContextVar, NOT an os.environ clear (env is shared with the worker heartbeat and
         # concurrent jobs); copy_context() carries it into the agent thread.
         self._non_dispatcher_token = enter_non_dispatcher_owned_context()
-        # Each run is its own MCP spend "chat" (its approval session key is "" for every job).
-        from tools.mcp_tool_costs import bind_run
-        self._spend_token = bind_run(self.task_id)
+        # WP-12: Core MCP spend tracking removed when tools/mcp_*.py moved to plugins/mcp-client.
+        self._spend_token = None
 
     def exit(self) -> None:
         from gateway.session_context import clear_session_vars
@@ -2357,9 +2345,6 @@ class _CronRunScope:
             self._cron_session_var.reset(self._cron_session_token)
         if self._non_dispatcher_token is not None:
             exit_non_dispatcher_owned_context(self._non_dispatcher_token)
-        if self._spend_token is not None:
-            from tools.mcp_tool_costs import unbind_run
-            unbind_run(self._spend_token)
         for name in _CRON_DELIVERY_VARS:
             self._var_map[name].set("")
 
@@ -4161,13 +4146,8 @@ def _resolve_max_parallel_workers() -> Optional[int]:
 
 
 def _sweep_mcp_orphans() -> None:
-    """Reap MCP stdio orphans (only PIDs flagged by tools.mcp_tool._run_stdio's finally block);
-    run AFTER jobs finish so live sessions are never touched."""
-    try:
-        from tools.mcp_tool_lifecycle import _kill_orphaned_mcp_children
-        _kill_orphaned_mcp_children()
-    except Exception as _e:
-        logger.debug("Post-tick MCP orphan cleanup failed: %s", _e)
+    """WP-12: Core MCP client extracted to isolated plugin plugins/mcp-client; no-op."""
+    return None
 
 
 def _process_due_job(job: dict, adapters, loop, verbose: bool) -> bool:

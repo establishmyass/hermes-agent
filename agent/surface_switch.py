@@ -87,9 +87,13 @@ def note_inert_pinned_tools(agent: Any, built_for_this_surface: list[str]) -> No
     thing that would still re-prefill the request behind the preserved prompt — so the model has
     to be TOLD they are inert here, or it plans around a ``focus_pane`` a terminal turn can only
     answer with ``tool_error("desktop only")``."""
-    from tools.mcp_tool_agent import agent_tool_names
     surface_names = set(built_for_this_surface)
-    inert = [name for name in agent_tool_names(agent) if name not in surface_names]
+    current_names = [
+        t["function"]["name"]
+        for t in (getattr(agent, "tools", None) or [])
+        if isinstance(t, dict) and isinstance(t.get("function"), dict) and t["function"].get("name")
+    ]
+    inert = [name for name in current_names if name not in surface_names]
     note = getattr(agent, "_surface_switch_note", "") or ""
     if not inert or not note:
         return

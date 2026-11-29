@@ -606,27 +606,9 @@ def _publish_runtime_main(agent: Any) -> None:
 
 
 def _refresh_mcp_tools_between_turns(agent: Any) -> None:
-    """Late-connecting MCP servers land in THIS turn's snapshot, before the first API
-    call assembles ``tools=``. ``preserve_prefix`` keeps the tool array append-only so a
-    flapping ``check_fn`` can't fork the cache."""
-    try:
-        # An authorization that committed after its connection card closed: same import-cost gate,
-        # the module is loaded only in a process that ran a connection operation.
-        # WP-01: tools.connectors.mcp was removed; using no-op adopt_late_connections
-        if "tools.connectors.mcp" in sys.modules:
-            def adopt_late_connections(agent):
-                """No-op replacement for deleted tools.connectors.mcp.adopt_late_connections."""
-                pass
-            adopt_late_connections(agent)
-        # Import-cost gate: MCP tools are only registered by code that already imported
-        # ``tools.mcp_tool`` (~0.4s); not in sys.modules => nothing to do.
-        if not getattr(agent, "_skip_mcp_refresh", False) and "tools.mcp_tool" in sys.modules:
-            from tools.mcp_tool_discovery import has_registered_mcp_tools
-            from tools.mcp_tool_agent import refresh_agent_mcp_tools
-            if has_registered_mcp_tools():
-                refresh_agent_mcp_tools(agent, quiet_mode=True, preserve_prefix=True)
-    except Exception:
-        logger.debug("between-turns MCP tool refresh skipped", exc_info=True)
+    """WP-12: Core MCP client extracted to isolated plugin plugins/mcp-client."""
+    _ = agent
+    return None
 
 
 def _bind_turn_identity(

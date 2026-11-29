@@ -238,28 +238,11 @@ def _listing_group_label(source_name: str) -> str:
 
 
 def hidden_declared_sources() -> list[dict[str, Any]]:
-    """Return deterministic summaries for declared MCP servers hidden by their check."""
-    from hermes_platform import declaration
-    from tools.mcp_liveness import unavailable_details
-    from tools.registry import registry
+    """Return deterministic summaries for declared MCP servers hidden by their check.
 
-    grouped: dict[str, list[Any]] = {}
-    for entry in registry.get_all_entries():
-        if entry.toolset.startswith("mcp-"):
-            grouped.setdefault(entry.toolset[4:], []).append(entry)
-    rows: list[dict[str, Any]] = []
-    for server_name in sorted(grouped):
-        if declaration.lookup(server_name) is None:
-            continue
-        entries = grouped[server_name]
-        if any(entry.check_fn is None or bool(entry.check_fn()) for entry in entries):
-            continue
-        details = unavailable_details(server_name)
-        if details is None:
-            continue
-        _decl, _current, sentence = details
-        rows.append({"name": server_name, "tool_count": len(entries), "unavailable": sentence})
-    return rows
+    WP-12: Core MCP client extracted to plugins/mcp-client; core reports no hidden MCP sources.
+    """
+    return []
 
 
 def build_catalog_listing_with_form(

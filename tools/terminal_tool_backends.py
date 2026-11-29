@@ -11,7 +11,6 @@ from typing import Any, Dict, Optional
 
 from agent.secret_scope import serves_routed_profile
 from tools.environments.local import LocalEnvironment as _LocalEnvironment
-from tools.environments.ssh import SSHEnvironment as _SSHEnvironment
 from tools.managed_tool_gateway import is_managed_tool_gateway_ready
 from tools.terminal_tool_config import _get_plugin_env_provider
 from tools.tool_backend_helpers import (has_direct_modal_credentials, managed_nous_tools_enabled,
@@ -88,14 +87,6 @@ def _build_local_env(*, cwd, timeout, local_config=None, **_):
     return _LocalEnvironment(cwd=cwd, timeout=timeout, persistent=(local_config or {}).get("persistent", True))
 
 
-def _build_ssh_env(*, cwd, timeout, ssh_config, probe_only=False, **_):
-    if not ssh_config or not ssh_config.get("host") or not ssh_config.get("user"):
-        raise ValueError("SSH environment requires ssh_host and ssh_user to be configured")
-    return _SSHEnvironment(host=ssh_config["host"], user=ssh_config["user"], port=ssh_config.get("port", 22),
-                           key_path=ssh_config.get("key", ""), cwd=cwd, timeout=timeout, probe_only=probe_only,
-                           persistent=ssh_config.get("persistent", True))
-
-
 def _stamp_sandbox_home(env_obj, provider, cwd) -> None:
     """Record the provider's declared home on this environment: a declared absolute path whatever ``cwd`` the
     environment started in (``terminal.cwd`` may pick another directory), or, for ``~``, the path it resolved
@@ -159,8 +150,8 @@ def _build_plugin_env(*, env_type, image, cwd, timeout, cc, task_id, **_):
     raise ValueError(f"Unknown environment type: {env_type}. Use {known}{terminal_backend_install_hint(env_type)}")
 
 
-# Built-in backend -> builder. Anything else is looked up in the plugin registry.
-_ENV_BUILDERS = {"local": _build_local_env, "ssh": _build_ssh_env}
+# Built-in backend -> builder. Anything else (including SSH via plugins/remote-ssh) is looked up in the plugin registry.
+_ENV_BUILDERS = {"local": _build_local_env}
 
 
 def _build_hosted_env(*, env_type, image, cwd, timeout, cc, **_):
@@ -209,16 +200,8 @@ def _create_environment(env_type: str, image: str, cwd: str, timeout: int,
 #   binary=(finder, version_arg, missing_log_or_None) runs ``<binary> <arg>``, ok iff rc == 0;
 #   module=(find_spec name, log message when absent);  post(config) -> bool.
 
-def _ssh_pre(config: dict[str, Any]) -> bool:
-    if config.get("ssh_host") and config.get("ssh_user"):
-        return True
-    return _reject("the SSH host and user are not configured (TERMINAL_SSH_HOST / TERMINAL_SSH_USER); "
-                   "run `hermes setup terminal` to enter them or pick the 'local' backend")
-
-
 _BACKEND_SPECS: dict[str, dict[str, Any]] = {
     "local": {},
-    "ssh": {"pre": _ssh_pre},
 }
 
 

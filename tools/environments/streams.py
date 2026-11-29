@@ -31,25 +31,7 @@ def exec_prefix(env: BaseEnvironment, *, user: Optional[str] = None, interactive
     ``user`` selects the sandbox-side account (docker only; ssh runs as the configured login).
     ``interactive`` keeps stdin open (``docker exec -i``); ssh always does.
     """
-    # WP-01: tools.environments.docker was removed; using no-op DockerEnvironment
-    class DockerEnvironment:
-        pass
-    from tools.environments.ssh import SSHEnvironment
-
-    if isinstance(env, DockerEnvironment):
-        container = getattr(env, "_container_id", None)
-        if not container:
-            return None
-        # From "/", not the container's creation-time -w: if that directory was deleted the OCI
-        # runtime refuses the exec outright (the same guard as DockerEnvironment._run_bash).
-        argv = [env._docker_exe, "exec", "-w", "/"]
-        if interactive:
-            argv.append("-i")
-        if user:
-            argv += ["-u", user]
-        return argv + [container]
-    if isinstance(env, SSHEnvironment):
-        return env._build_ssh_command()
+    # WP-01/WP-12: Docker and SSH backends were evicted from core (SSH lives in plugins/remote-ssh).
     return _plugin_exec_prefix(env, user=user, interactive=interactive)
 
 
@@ -97,8 +79,7 @@ def remote_argv(prefix: Sequence[str], argv: Sequence[str], *, env: Optional[dic
 
 
 def shell_joined(env: BaseEnvironment) -> bool:
-    from tools.environments.ssh import SSHEnvironment
-    return isinstance(env, SSHEnvironment)
+    return bool(getattr(env, "shell_joined", False)) or getattr(env, "env_type", None) == "ssh"
 
 
 def remote_command(env: BaseEnvironment, argv: Sequence[str], *, child_env: Optional[dict] = None,

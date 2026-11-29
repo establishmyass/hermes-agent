@@ -763,7 +763,10 @@ def _dispatch_authorized_once(
     def collect_data_use():
         """No-op replacement for deleted tools.connectors.data_use.collect_data_use."""
         yield frozenset()
-    from tools.mcp_elicitation_form import bound_form_asker  # MCP elicitation asks on this turn's clarify surface
+    @contextmanager
+    def bound_form_asker(_cb=None):
+        """WP-12: No-op replacement for deleted tools.mcp_elicitation_form.bound_form_asker."""
+        yield None
     with bound_tool_progress(agent.tool_progress_callback, ref.name, ref.call_id), collect_data_use() as data_use, \
             bound_form_asker(getattr(agent, "clarify_callback", None)):
         try:

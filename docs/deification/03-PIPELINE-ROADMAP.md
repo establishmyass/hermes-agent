@@ -39,9 +39,9 @@ Deliver a runnable, login-protected, browser-accessible agent with team collabor
 
 ### Milestone C — Extensibility Cornerstone ("Plugin Ecosystem & Creator Mode")
 Prove safe extensibility at the edges without bloating core:
-- [ ] **Creator Mode & Ephemeral Test Sandbox (WP-11):** Path-jailed `.staging/`, throwaway resource-capped sandbox runner (`256 MiB`, `15s`, zero network/secrets/broker), TOCTOU tree-hash freeze before promotion, hard escalation lock under Owner auto-approve, `tools/creator_tool.py`.
-- [ ] **Plugin UI Bridge & Management UI (WP-15 + remaining WP-14):** Safe declarative JSON-UI renderer + `sandbox="allow-scripts"` opaque-origin iframe + typed `postMessage` bridge + Creator Mode Staging Review UI.
-- [ ] **3 Reference Isolated Plugins (WP-12):** Evict `tools/mcp_*.py` → `plugins/mcp-client`, evict `tools/environments/ssh.py` → `plugins/remote-ssh`, add `plugins/channel-telegram`.
+- [x] **Creator Mode & Ephemeral Test Sandbox (WP-11):** Path-jailed `.staging/`, throwaway resource-capped sandbox runner (`256 MiB`, `15s`, zero network/secrets/broker), TOCTOU tree-hash freeze before promotion, hard escalation lock under Owner auto-approve, `tools/creator_tool.py`.
+- [x] **Plugin UI Bridge & Management UI (WP-15 + remaining WP-14):** Safe declarative JSON-UI renderer + `sandbox="allow-scripts"` opaque-origin iframe + typed `postMessage` bridge + Creator Mode Staging Review UI.
+- [x] **3 Reference Isolated Plugins (WP-12):** Evict `tools/mcp_*.py` → `plugins/mcp-client`, evict `tools/environments/ssh.py` → `plugins/remote-ssh`, add `plugins/channel-telegram`.
 
 ### Milestone D — Hardened VPS Deploy Pack & Release Gate ("Deployable Fortress")
 Turnkey production deployment for a 4–8 GB CPU VPS with full `TB-1`–`TB-6` proof:

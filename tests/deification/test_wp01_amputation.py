@@ -183,6 +183,8 @@ class TestWP01Amputation(unittest.TestCase):
             "tools.environments.managed_modal",
             "tools.environments.daytona",
             "tools.environments.vercel_sandbox",
+            "tools.environments.ssh",
+            "tools.mcp_",
         ]
 
         # Directories to scan for imports
@@ -281,7 +283,7 @@ class TestWP01Amputation(unittest.TestCase):
 
         self.assertTrue(env_builders_found, "_ENV_BUILDERS not found in terminal_tool_backends.py")
 
-        allowed_backends = {"local", "ssh"}
+        allowed_backends = {"local"}
         self.assertEqual(
             actual_backends,
             allowed_backends,

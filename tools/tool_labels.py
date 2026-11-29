@@ -8,7 +8,8 @@ from typing import Any, Dict, List, Optional
 def parse_connector_name(fn_name):
     """No-op replacement for deleted tools.connectors.gateway.names.parse_connector_name."""
     return None
-from tools.mcp_tool_schema import MCP_TOOL_NAME_PREFIX
+# WP-12: core tools.mcp_* was extracted to plugins/mcp-client
+MCP_TOOL_NAME_PREFIX = "mcp_"
 
 logger = logging.getLogger("tools.tool_labels")
 

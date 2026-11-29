@@ -762,70 +762,27 @@ def _persist_system_prompt(agent, failure_message: str, *, persist_tools: bool =
         store = agent_interface(agent)
         (store.sessions if store is not None else agent._session_db).update_system_prompt(
             agent.session_id, agent._cached_system_prompt)
-        if persist_tools:
-            from tools.mcp_tool_agent import persist_agent_tool_names
-            persist_agent_tool_names(agent)
+        # WP-12: core tools.mcp_tool_agent extracted to plugins/mcp-client; tool prefix pinning is no-op
+        _ = persist_tools
     except Exception as exc:
         logger.warning(failure_message, agent.session_id, exc)
 
 
 def _restore_pinned_tools(agent, session_row) -> list:
-    """Pin ``agent.tools`` to the session's persisted array (tools freeze); returns the names
-    this surface built BEFORE the pin merged a previous surface's tools back in."""
-    from tools.mcp_tool_agent import agent_tool_names, persist_agent_tool_names, restore_agent_tool_prefix
-    built_for_this_surface = agent_tool_names(agent)
-    saved_tools = session_row.get("tool_names") if session_row else None
-    try:
-        pin = json.loads(saved_tools) if saved_tools else None
-    except ValueError:
-        pin = None  # a pin hash whose row an older build's cleanup swept resolves to itself
-    try:
-        if pin:
-            restore_agent_tool_prefix(agent, pin)
-        elif session_row is not None and not getattr(agent, "_persist_disabled", False):
-            # No usable pin (swept row, a session from before pins): pin what this turn sends,
-            # or every later hop re-derives tools[] until the next compaction.
-            persist_agent_tool_names(agent)
-    except Exception:
-        logger.debug("tool prefix restore skipped", exc_info=True)
-    return built_for_this_surface
+    """Return the tool names currently attached to ``agent`` (WP-12: core MCP tool pinning removed)."""
+    _ = session_row
+    tools = getattr(agent, "tools", None) or []
+    return [
+        t["function"]["name"]
+        for t in tools
+        if isinstance(t, dict) and isinstance(t.get("function"), dict) and t["function"].get("name")
+    ]
 
 
 def _refresh_bot_chat_tools(agent) -> None:
-    """Rebuild ``agent.tools`` for a Bot Chat capability refresh through the builder that
-    created the session, so the refreshed set is what a fresh desktop/TUI session gets
-    (#124211). A canonical Bot Chat never forks, so its tools[] is otherwise a fossil of
-    session creation: ``hermes tools enable/disable`` writes ``platform_toolsets`` and the
-    automatic between-turns refresh reuses the build-time selection. Only the desktop/TUI
-    gateway keeps agents alive across turns; every other surface builds a fresh agent whose
-    tools[] already reflects config. No prefix preservation: a disabled toolset must drop,
-    and the prompt rebuild this rides on already breaks the cache."""
-    from gateway.session_policy import active_policy
-    policy = active_policy()
-    platform = getattr(agent, "platform", None)
-    if policy is None and platform not in ("desktop", "tui"):
-        return
-    try:
-        from tools.mcp_tool_agent import refresh_agent_mcp_tools
-        if policy is not None:
-            # Gateway-owned session (managed worker / owner turn): toolsets are frozen in its
-            # launch policy, so live config edits never widen or narrow a running session.
-            refresh_agent_mcp_tools(agent, enabled_override=list(policy.toolsets),
-                                    quiet_mode=True, content_aware=True)
-            return
-        # WP-01: tui_gateway was removed; using no-op toolset loaders
-        def _load_disabled_toolsets():
-            """No-op replacement for deleted tui_gateway.server._load_disabled_toolsets."""
-            return []
-        def _load_enabled_toolsets(platform):
-            """No-op replacement for deleted tui_gateway.server._load_enabled_toolsets."""
-            return []
-        refresh_agent_mcp_tools(
-            agent, enabled_override=_load_enabled_toolsets(platform),
-            disabled_override=_load_disabled_toolsets(), quiet_mode=True, content_aware=True)
-    except Exception as exc:
-        logger.warning("Bot Chat capability refresh kept the previous tools for session %s: %s",
-                       agent.session_id, exc)
+    """No-op after WP-01/WP-12 removed legacy desktop/TUI gateway and core MCP refresh."""
+    _ = agent
+    return None
 
 
 def _restore_or_build_system_prompt(agent, system_message, conversation_history):
