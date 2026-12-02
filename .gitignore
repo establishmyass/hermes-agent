@@ -340,5 +340,8 @@ infografico/
 
 apps/desktop/.dist-build*
 
-# Deification frontend build output
+# Deification frontend build output, local deploy secrets, and workspace analysis cache
 frontend/dist/
+deploy/.env
+deploy/*.key
+.ua/
